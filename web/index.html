@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#f3efe2">
+  <meta name="description" content="Chronicle：你的 Mac 记得你的每一天。">
+  <title>Chronicle</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='6 6 88 94' fill='%23FCF8EB'%3E%3Crect x='7' y='7' width='86' height='86' rx='20' fill='%23191814'/%3E%3Cpath d='M68 17H73L74 36H69C66 26 61 22 54 22C45 22 41 30 41 42C41 54 45 62 55 62C63 62 68 57 71 48H76C74 61 65 68 52 68C35 68 24 58 24 42C24 26 36 16 52 16C60 16 64 19 66 19Z'/%3E%3Cpath d='M15 69Q18 74 25 74H78Q84 74 87 69Q86 86 74 86H28Q15 86 15 74Z'/%3E%3Cpath fill='%23ff481c' d='M56 74H74V98L65 93 56 98Z'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <a class="skip" href="#main">跳到主要内容</a>
+
+  <header class="bar" id="bar">
+    <a class="brand" href="/" data-nav="day" aria-label="Chronicle 时间线">
+      <svg class="brand-mark" viewBox="6 6 88 94" aria-hidden="true">
+        <rect x="7" y="7" width="86" height="86" rx="18" fill="var(--ink)"/>
+        <path d="M68 17H73L74 36H69C66 26 61 22 54 22C45 22 41 30 41 42C41 54 45 62 55 62C63 62 68 57 71 48H76C74 61 65 68 52 68C35 68 24 58 24 42C24 26 36 16 52 16C60 16 64 19 66 19Z"/>
+        <path d="M15 69Q18 74 25 74H78Q84 74 87 69Q86 86 74 86H28Q15 86 15 74Z"/>
+        <path fill="var(--ember)" d="M56 74H74V98L65 93 56 98Z"/>
+      </svg>
+      <span>Chronicle</span>
+    </a>
+
+    <nav class="tabs" aria-label="主要页面">
+      <a href="/" data-nav="day">时间线</a>
+      <a href="/?view=memory" data-nav="memory">记忆</a>
+    </nav>
+
+    <div class="bar-actions">
+      <button class="search-btn" type="button" data-action="search-open" aria-label="搜索（⌘K）">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.6" cy="8.6" r="5.6"/><path d="m12.8 12.8 4.2 4.2"/></svg>
+        <span>搜索</span>
+        <kbd>⌘K</kbd>
+      </button>
+      <button class="status" type="button" id="status" data-action="status-open" aria-haspopup="dialog" aria-expanded="false">
+        <i class="status-dot" aria-hidden="true"></i>
+        <span class="status-text">正在连接…</span>
+      </button>
+      <a class="icon-btn" href="/?view=settings" data-nav="settings" aria-label="设置" title="设置">
+        <svg viewBox="0 0 24 24" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10.3 1.7h3.4l.55 2.5 1.65.69 2.16-1.38 2.43 2.43-1.38 2.16.69 1.65 2.5.55v3.4l-2.5.55-.69 1.65 1.38 2.16-2.43 2.43-2.16-1.38-1.65.69-.55 2.5h-3.4l-.55-2.5-1.65-.69-2.16 1.38-2.43-2.43 1.38-2.16-.69-1.65-2.5-.55v-3.4l2.5-.55.69-1.65-1.38-2.16 2.43-2.43 2.16 1.38 1.65-.69Z"/>
+          <circle cx="12" cy="12" r="3.45"/>
+        </svg>
+      </a>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1" aria-live="polite" aria-busy="true"></main>
+
+  <div id="layer"></div>
+  <div class="toast-zone" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

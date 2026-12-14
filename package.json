@@ -1,0 +1,51 @@
+{
+  "name": "chronicle",
+  "version": "0.5.0",
+  "description": "Background activity recorder for macOS: captures what apps/windows/URLs you use (no screen/audio), summarizes with LLM, serves a local timeline web UI, and exposes MCP tools for AI to query your history.",
+  "main": "daemon.mjs",
+  "scripts": {
+    "setup": "node setup.mjs",
+    "daemon": "node daemon.mjs",
+    "summarize": "node summarize.mjs",
+    "mcp": "node mcp-entry.mjs",
+    "service:install": "node setup.mjs --service-install",
+    "service:uninstall": "node uninstall.mjs --service-only",
+    "check": "node --check setup.mjs && node --check uninstall.mjs && node --check daemon.mjs && node --check summarize.mjs && node --check mcp-entry.mjs && node --check mcp-install.mjs && node --check web/app.js && node --check shared/privacy.mjs && node --check shared/segments.mjs && node --check shared/model-config.mjs && node --check shared/app-icons.mjs && node --check shared/retention.mjs && node --check shared/maintenance.mjs && node --check shared/audit.mjs && node --check shared/coverage.mjs && node --check shared/team.mjs && node --check shared/analysis-catchup.mjs && node --check shared/memory.mjs && node --check shared/atoms.mjs && node --check shared/rhythm.mjs && node --check shared/exam.mjs && node --check shared/sync.mjs && node --check shared/agent-registry.mjs && node --check shared/agent-executor.mjs && node --check shared/work-ledger.mjs && node --check shared/insights.mjs && node --check shared/compression.mjs && node --check shared/input-evidence.mjs && node --check shared/taste.mjs && node --check shared/recall.mjs && node --check shared/index.mjs && node --check shared/sync-crypto.mjs",
+    "maintain": "node daemon.mjs --maintain",
+    "maintain:dry": "node daemon.mjs --maintain --dry-run",
+    "uninstall": "node uninstall.mjs",
+    "mcp:install": "node mcp-install.mjs",
+    "memory:consolidate": "node summarize.mjs --consolidate"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "chronicle": "./setup.mjs",
+    "chronicle-daemon": "./daemon.mjs",
+    "chronicle-mcp": "./mcp-entry.mjs"
+  },
+  "dependencies": {
+    "zod": "^3.23.8",
+    "@modelcontextprotocol/sdk": "^1.0.0"
+  },
+  "files": [
+    "swift/",
+    "daemon.mjs",
+    "mcp-entry.mjs",
+    "summarize.mjs",
+    "setup.mjs",
+    "uninstall.mjs",
+    "web/",
+    "shared/",
+    "mcp-install.mjs",
+    "install.command",
+    "INSTALL.md",
+    "assets/",
+    "native/"
+  ]
+}
