@@ -30,6 +30,7 @@
 // 注意：本进程 stdout 承载 MCP 协议，日志一律走 stderr。
 
 import path from 'node:path';
+import { readFileSync } from 'node:fs';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
@@ -51,6 +52,7 @@ import {
 import { getPreset, resolveApiKey } from './shared/model-config.mjs';
 import { tasteCheck } from './shared/taste.mjs';
 import { recall } from './shared/recall.mjs';
+import { recordToolUsage } from './shared/tool-usage.mjs';
 
 /** 本地 HTTP 服务端口（与 daemon.mjs 默认一致；env 覆盖）。 */
 export const DEFAULT_HTTP_PORT = 3777;
@@ -521,7 +523,8 @@ async function checkDraft(home, args, env, fetchImpl, legacy = false) {
 
 /** 新会话默认只注册两个工具。旧版工具集必须由启动方明确选择。 */
 export function createChronicleMcpServer({ home = chronicleHome(), daemon = null, httpPort, fetchImpl, env = process.env, legacyTools = false } = {}) {
-  const server = new McpServer({ name: 'chronicle', version: '0.5.0' }, legacyTools ? {} : { instructions: INSTRUCTIONS });
+  const { version } = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
+  const server = new McpServer({ name: 'chronicle', version }, legacyTools ? {} : { instructions: INSTRUCTIONS });
   if (legacyTools) {
     registerLegacyTools(server, home, { daemon, port: httpPort, fetchImpl, env });
     return server;
@@ -535,7 +538,14 @@ export function createChronicleMcpServer({ home = chronicleHome(), daemon = null
       task: z.string().max(4000).optional().describe('自然语言描述当前任务、项目名或想追问的问题，留空取近期概览'),
       cwd: z.string().max(2048).optional().describe('当前项目目录，用于优先查找相关项目'),
     },
-  }, async ({ task, cwd }) => text(redactSecrets(recall(home, { task, cwd }))));
+  }, async ({ task, cwd }) => {
+    let stats;
+    try {
+      return text(redactSecrets(recall(home, { task, cwd, onResult: r => { stats = r; } })));
+    } finally {
+      recordToolUsage(home, 'recall', stats);
+    }
+  });
 
   server.registerTool('review', {
     title: '检查成果',
@@ -545,8 +555,13 @@ export function createChronicleMcpServer({ home = chronicleHome(), daemon = null
       task: z.string().trim().min(1).max(4000).describe('用户当前需求、验收标准与必要背景'),
       draft: z.string().trim().min(1).max(40000).describe('准备交付的实际文本或需要审查的片段'),
       domain: z.string().max(40).optional().describe('只对照这个领域的纠正。通常留空'),
+      cwd: z.string().max(2048).optional().describe('当前项目目录，只用于本机筛选同一项目的依据'),
     },
-  }, async (args) => text(JSON.stringify(await checkDraft(home, args, env, fetchImpl))));
+  }, async (args) => {
+    const result = await checkDraft(home, args, env, fetchImpl);
+    recordToolUsage(home, 'review', result);
+    return text(JSON.stringify(result));
+  });
   return server;
 }
 

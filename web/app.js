@@ -412,6 +412,52 @@
     return Number.isFinite(ms) ? dateKey(ms) : '';
   };
   const denyHtml = (id) => (id ? `<button class="btn small" type="button" data-action="atom-deny" data-atom="${esc(id)}">不对</button>` : '');
+  const verifiedMark = (item) => item.manualVerified ? '<span class="pill quiet">本人核实</span>' : '';
+
+  // 每行只核对一个事实。称呼与话题独立，核实选择不等于核实推断的原因。
+  function reviewRowHtml(item, kind, today) {
+    const id = item.atomId || listOf(item.evidence)[0];
+    const day = dayOf(item.t || item.since || item.lastSeen);
+    const meta = [day && dayTitle(day, today)];
+    let title, label;
+    if (kind === 'decision') {
+      title = item.chosen;
+      label = '确认选择';
+      meta.push(item.relatedInput ? '找到相关输入，未确认选择' : item.reviewReason || '缺少本人选择的依据');
+    } else if (kind === 'promise') {
+      const who = item.who || '对象不明';
+      const source = item.direction === 'owe' ? `我答应${who}` : item.direction === 'owed' ? `${who}答应我` : `${who}（方向不明）`;
+      title = `${source}：${item.what}`;
+      label = '确认承诺';
+      meta.push(item.status === 'done' ? '已完成' : item.status === 'open' ? '未完成' : '状态不明', item.due && `约定 ${item.due}`, item.reviewReason);
+    } else if (kind === 'topic') {
+      title = `${item.name}：${item.text}`;
+      label = '确认话题';
+    } else {
+      title = item.name;
+      label = '确认称呼';
+      meta.push(item.reviewReason);
+    }
+    const reviewKey = typeof item.reviewKey === 'string' ? item.reviewKey : '';
+    const needsWho = kind === 'promise' && item.needsWho === true;
+    const name = needsWho && reviewKey
+      ? '<label class="review-who">补全承诺对象<input class="field" type="text" data-review-who maxlength="40" required placeholder="填写具体称呼" autocomplete="off" spellcheck="false"></label>' : '';
+    const button = (action, text) => `<button class="btn small" type="button" data-action="atom-review" data-feedback="${action}" data-atom="${esc(id)}">${text}</button>`;
+    const accept = item.canVerify === false && !needsWho ? '' : button(kind === 'topic' ? 'verify-topic' : 'verify', label);
+    const dismiss = button(kind === 'topic' ? 'dismiss-topic' : 'deny', '排除');
+    const source = id ? `<button type="button" class="link" data-atom="${esc(id)}">看依据</button>` : '';
+    const controls = id && reviewKey ? `<span class="rowx-side">${accept}${dismiss}</span>` : '<span class="rowx-meta">请刷新后核对</span>';
+    return `<div class="rowx review-row" data-review-key="${esc(reviewKey)}"><span class="rowx-main"><span class="rowx-title">${esc(title)}</span><span class="rowx-meta">${esc(meta.filter(Boolean).join(' · '))} ${source}</span>${name}</span>${controls}</div>`;
+  }
+
+  function reviewQueueHtml(groups, today, section) {
+    const count = groups.reduce((n, [, , items]) => n + items.length, 0);
+    if (!count) return '';
+    const folds = groups.filter(([, , items]) => items.length).map(([kind, title, items, note]) =>
+      `<details class="fold review-group" data-review-group="${kind}"><summary>${title}（${items.length} 条）</summary><div class="fold-body"><p class="section-sub">${note}</p><div class="rows">${items.map(item => reviewRowHtml(item, kind, today)).join('')}</div></div></details>`
+    ).join('');
+    return section('待你核对', '<p class="section-sub">这些内容尚未证实，助手不会当作事实引用。可以逐条查看依据、确认或排除。</p>' + folds, `${count} 条`, '待你核对', count, '条');
+  }
 
   // 时间线只加总各时段亲手操作的分钟数。记忆页按有操作的天数求平均。
   function hourlyMinutes(buckets) {
@@ -535,24 +581,18 @@
   /** 仅在有后续证据时标注，最新话题尚无后续不能推断没有跟进。 */
   function personHtml(c, today) {
     const day = dayOf(c.lastSeen);
-    if (c.unconfirmed) {
-      const ref = listOf(c.evidence)[0];
-      const meta = [day && dayTitle(day, today), c.reviewReason].filter(Boolean).join(' · ');
-      return `<button type="button" class="rowx" data-atom="${esc(ref)}"><span class="rowx-main"><span class="rowx-title">${esc(c.name)}</span><span class="rowx-meta">${esc(meta)}</span></span><span class="chev" aria-hidden="true"></span></button>`;
-    }
     const meta = [day ? `最近 ${dayTitle(day, today)}` : '', `出现 ${numOr0(c.days)} 天`].filter(Boolean).join(' · ');
     const roles = listOf(c.roles).map((r) => String(r ?? '').trim()).filter(Boolean).map((r) => `<span class="pill">${esc(r)}</span>`).join('')
       + (c.stale ? '<span class="pill quiet">近 30 天无记录</span>' : '');
-    const topics = listOf(c.topics).filter((t) => t && t.text).map((t) => {
+    const topics = listOf(c.topics).filter((t) => t?.text && t.topicVerified !== false).map((t) => {
       const raw = String(t.text);
       const prefix = t.kind === 'owe' ? '我答应了' : t.kind === 'owed' ? '对方答应了' : '';
       // 服务端有的已经把「谁答应了」写在话题开头：去掉，统一由这里加
       const body = prefix && raw.startsWith(prefix) ? raw.slice(prefix.length).replace(/^\s*[:：]\s*/, '') : raw;
-      const mark = t.topicVerified === false ? '<span class="pill quiet">话题待核对</span>'
-        : t.followUp === true ? '<span class="pill quiet">有后续记录</span>' : '';
+      const mark = verifiedMark(t) + (t.followUp === true ? '<span class="pill quiet">有后续记录</span>' : '');
       return `<li><button class="person-topic" type="button" data-atom="${esc(t.atomId)}"><span class="person-text">${prefix ? `<b>${prefix}</b>：` : ''}${inlineMd(body)}</span>${mark}</button></li>`;
     }).join('');
-    return `<article class="person"><header class="person-head"><h3 class="person-name">${esc(c.name)}</h3>${roles}</header><p class="note-meta">${esc(meta)}</p>${topics ? `<ul class="person-topics">${topics}</ul>` : ''}</article>`;
+    return `<article class="person"><header class="person-head"><h3 class="person-name">${esc(c.name)}</h3>${verifiedMark(c)}${roles}</header><p class="note-meta">${esc(meta)}</p><ul class="person-topics">${topics}</ul></article>`;
   }
 
   /** 「账」的一行：谁：什么；小字是从哪天起、已经几天、有没有约好的日期；行尾是「不对」 */
@@ -561,7 +601,7 @@
     const waited = since ? Math.max(0, Math.round((parseDateKey(today) - parseDateKey(since)) / DAY_MS)) : null;
     const meta = [e.reviewReason, since ? `从 ${dayTitle(since, today)} 起` : '', waited === null ? '' : `已 ${waited} 天`, parseDateKey(e.due) ? `约定 ${dayTitle(e.due, today)}` : ''].filter(Boolean).join(' · ');
     const main = `<span class="rowx-main"><span class="rowx-title">${e.who ? `${esc(e.who)}：` : ''}${inlineMd(e.what)}${e.stalled && e.who ? '<span class="pill quiet">记录已满 14 天</span>' : ''}</span>${meta ? `<span class="rowx-meta">${esc(meta)}</span>` : ''}</span>`;
-    return `<div class="rowx">${main}<span class="rowx-side">${denyHtml(e.atomId)}</span></div>`;
+    return `<div class="rowx">${main}<span class="rowx-side">${verifiedMark(e)}${denyHtml(e.atomId)}</span></div>`;
   }
 
   /** 「账」：两列，等别人的 / 我答应别人的 */
@@ -573,12 +613,8 @@
   /** 「决定」的一行：选了什么（放弃了什么）；另起一行写因为什么；前提被新事实推翻的标「待重看」；整行能点开看依据 */
   function decisionRowHtml(d, today) {
     const day = dayOf(d.t);
-    if (d.status === 'unconfirmed') {
-      const hint = d.relatedInput ? '找到相关输入，未确认选择' : '缺少本人选择的依据';
-      return `<button class="rowx" type="button" data-atom="${esc(d.atomId)}"><span class="rowx-main"><span class="rowx-title">${inlineMd(d.chosen)}</span><span class="rowx-meta">${esc(hint)}</span></span><span class="rowx-side">${day ? esc(dayTitle(day, today)) : ''}<span class="chev" aria-hidden="true"></span></span></button>`;
-    }
-    const rejected = d.rejected ? ` <span class="muted">（放弃了 ${inlineMd(d.rejected)}）</span>` : '';
-    const body = `<span class="rowx-main"><span class="rowx-title">${inlineMd(d.chosen)}${rejected}</span>${d.because ? `<span class="rowx-desc">因为 ${inlineMd(d.because)}</span>` : ''}</span>`;
+    const rejected = d.rejected && !d.manualVerified ? ` <span class="muted">（放弃了 ${inlineMd(d.rejected)}）</span>` : '';
+    const body = `<span class="rowx-main"><span class="rowx-title">${verifiedMark(d)}${inlineMd(d.chosen)}${rejected}</span>${d.because && !d.manualVerified ? `<span class="rowx-desc">因为 ${inlineMd(d.because)}</span>` : ''}</span>`;
     const side = `<span class="rowx-side">${day ? `<span class="rowx-meta">${esc(dayTitle(day, today))}</span>` : ''}${d.status === 'revisit' ? '<span class="pill amber">待重看</span>' : ''}<span class="chev" aria-hidden="true"></span></span>`;
     return `<button class="rowx" type="button" data-atom="${esc(d.atomId)}">${body}${side}</button>`;
   }
@@ -627,10 +663,38 @@
     if (!total || !numOr0(total.dayCount)) return '';
     const p = total.paired;
     const paired = numOr0(p?.count) > 0
-      ? `<p class="note-meta">逐题对比 ${numOr0(p.count)} 条，带记忆后 ${numOr0(p.better)} 条改善，${numOr0(p.same)} 条持平，${numOr0(p.worse)} 条变差。</p>` : '';
-    const reasons = [['noDraft', '缺少先前输出'], ['noMemory', '缺少历史记忆'], ['invalid', '结果无法判定'], ['skipped', '模型未作答']]
-      .filter(([key]) => numOr0(total[key]) > 0).map(([key, text]) => `${text} ${numOr0(total[key])} 条`);
-    return `<p class="note-meta">近 30 天有 ${numOr0(total.dayCount)} 天参加盲测。这些天有 ${numOr0(total.eligible)} 条符合条件的纠正，抽取 ${numOr0(total.selected)} 条，完成两组对比 ${numOr0(total.corrections)} 条。${reasons.length ? reasons.join('，') + '。' : ''}</p>${paired}`;
+      ? `<p class="exam-paired">逐题对比 ${numOr0(p.count)} 条，带记忆后 ${numOr0(p.better)} 条改善，${numOr0(p.same)} 条持平，${numOr0(p.worse)} 条变差。</p>` : '';
+    const partial = total.corrections && 'partial' in total && 'basePartial' in total
+      ? `另有部分猜中 ${numOr0(total.partial)} 条，不带记忆 ${numOr0(total.basePartial)} 条。` : '';
+    const counts = { ...total, noMemory: numOr0(total.noMemory) - numOr0(total.noMatch) };
+    const reasons = [['noDraft', '缺少先前输出'], ['noMemory', '缺少历史记忆'], ['noMatch', '没有相关记忆'], ['invalid', '结果无法判定'], ['skipped', '模型未作答']]
+      .filter(([key]) => numOr0(counts[key]) > 0).map(([key, text]) => `${text} ${numOr0(counts[key])} 条`);
+    const f = total.focused;
+    const focused = f && numOr0(f.count) > 0
+      ? `<p class="note-meta">其中按草稿筛选记忆的 ${numOr0(f.count)} 条，${numOr0(f.better)} 条改善，${numOr0(f.same)} 条持平，${numOr0(f.worse)} 条变差。</p>`
+      : f ? '<p class="note-meta">按草稿筛选记忆后，还没有可对比的结果。</p>' : '';
+    const previous = p && f && numOr0(p.count) > numOr0(f.count)
+      ? `<p class="note-meta">原检索方式 ${numOr0(p.count) - numOr0(f.count)} 条，${numOr0(p.better) - numOr0(f.better)} 条改善，${numOr0(p.same) - numOr0(f.same)} 条持平，${numOr0(p.worse) - numOr0(f.worse)} 条变差。</p>` : '';
+    return `${paired}${focused}${previous}<p class="note-meta">${partial}近 30 天有 ${numOr0(total.dayCount)} 天参加盲测。这些天有 ${numOr0(total.eligible)} 条符合条件的纠正，抽取 ${numOr0(total.selected)} 条，完成两组对比 ${numOr0(total.corrections)} 条。${reasons.length ? reasons.join('，') + '。' : ''}</p>`;
+  }
+
+  function toolUsageHtml(usage, today) {
+    if (!usage) return '';
+    const { recall: r = {}, review: v = {} } = usage;
+    const since = Date.parse(usage.since);
+    const last = Date.parse(usage.lastAt);
+    const times = [
+      Number.isFinite(since) && `期间首次调用 ${whenLabel(since, today)}`,
+      Number.isFinite(last) && `上次调用 ${whenLabel(last, today)}`,
+    ].filter(Boolean).join(' · ');
+    const types = [['projects', '项目'], ['preferences', '偏好'], ['decisions', '决定'], ['people', '人物'], ['promises', '承诺']]
+      .filter(([key]) => numOr0(r[key]) > 0).map(([key, label]) => label + ' ' + numOr0(r[key]) + ' 次');
+    const results = numOr0(r.calls) + numOr0(v.calls) > 0
+      ? `<div class="usage-results"><p><b>查记忆 ${numOr0(r.calls)} 次</b>查到 ${numOr0(r.hits)} 次，未查到 ${numOr0(r.empty)} 次，失败 ${numOr0(r.errors)} 次</p><p><b>复核草稿 ${numOr0(v.calls)} 次</b>指出问题 ${numOr0(v.flagged)} 次，未发现问题 ${numOr0(v.clear)} 次，跳过 ${numOr0(v.skipped)} 次，失败 ${numOr0(v.errors)} 次</p></div>
+        ${types.length ? `<p class="note-meta">查到的内容包括${types.join('、')}。一次可能查到多类内容。</p>` : ''}
+        <p class="note-meta">仅统计更新后记录到的调用，无法判断助手是否采纳，也无法区分主动查询和按要求查询。</p>`
+      : '<p class="section-sub">这段时间暂未记录到调用。更新前的使用情况没有计入。</p>';
+    return memSection('助手实际调用', results + (times ? `<p class="note-meta">${esc(times)}</p>` : ''), `近 ${numOr0(usage.days) || 30} 天`);
   }
 
   /** 今天页的成绩单：拿你当天的纠正考昨天的记忆，近 30 天猜中几次；点了去记忆页看每次猜了什么。没有考试记录就不出 */
@@ -677,7 +741,7 @@
     const day = dayOf(r.t);
     const head = `${day ? `<span class="rowx-meta">${esc(dayTitle(day, today))}</span>` : ''}${r.recurring ? '<span class="pill quiet" title="本人以前就提过这条">反复提过</span>' : ''}当 ${inlineMd(String(r.situation ?? ''))}，“${inlineMd(String(r.quote ?? ''))}”`;
     if (r.unexaminable) {
-      const why = { NO_DRAFT: '没有找到纠正前的输出', NO_MEMORY: '当时没有历史记忆', INVALID_OUTPUT: '结果无法判定' };
+      const why = { NO_DRAFT: '没有找到纠正前的输出', NO_MEMORY: '当时没有历史记忆', NO_MATCH: '没有相关记忆', INVALID_OUTPUT: '结果无法判定' };
       return `<li><span class="exam-head">${head}<span class="exam-verdicts"><span class="pill quiet">${esc(why[r.unexaminable] || '考不了')}</span></span></span></li>`;
     }
     const pill = (label, g) => {
@@ -705,9 +769,8 @@
       side = MIRROR_VERDICTS[m.verdict]
         ? `<span class="pill">${MIRROR_VERDICTS[m.verdict]}</span>`
         : `<span class="mirror-actions">${Object.entries(MIRROR_VERDICTS).map(([v, label]) => `<button class="btn small" type="button" data-action="mirror-verdict" data-title="${esc(String(m.taskTitle ?? ''))}" data-verdict="${v}">${label}</button>`).join('')}</span>`;
-    } else if (m.kind === 'repeat') {
-      // 同一类纠正反复出现：现在就重新整理「怎么判断」，让它提炼成规则
-      side = '<button class="btn small" type="button" data-action="you-synthesize">写进怎么判断</button>';
+    } else if (m.kind === 'repeat' && atomId) {
+      side = `<button class="btn small" type="button" data-atom="${esc(atomId)}">看原话</button>`;
     }
     return `<div class="rowx"><span class="rowx-main">${body}</span>${side ? `<span class="rowx-side">${side}</span>` : ''}</div>`;
   }
@@ -717,7 +780,11 @@
     if (!view) return [];
     const principles = listOf(view.principles).filter((p) => p && p.text);
     const taste = listOf(view.taste).map((g) => ({ ...g, items: listOf(g && g.items) })).filter((g) => g.items.length);
-    const people = listOf(view.people).filter(c => c?.name && !c.unconfirmed);
+    const named = listOf(view.people).filter(c => c?.name && !c.unconfirmed);
+    const hasTopic = c => listOf(c.topics).some(t => t?.text && t.topicVerified !== false);
+    const people = named.filter(hasTopic);
+    const namesOnly = named.filter(c => !hasTopic(c));
+    const pendingTopics = named.flatMap(c => listOf(c.topics).filter(t => t?.text && t.topicVerified === false).map(t => ({ ...t, name: c.name })));
     const pendingPeople = listOf(view.people).filter(c => c?.name && c.unconfirmed);
     const ledger = view.ledger || {};
     const waiting = listOf(ledger.waitingFor).filter((e) => e && e.what);
@@ -734,23 +801,38 @@
       + (legacy ? `<p class="note-meta">旧版回顾共 ${numOr0(legacy.corrections)} 条，带记忆命中 ${numOr0(legacy.hits)} 条，不带记忆命中 ${numOr0(legacy.base)} 条。旧方法用已知答案查找提示，不计入盲测。</p>` + details(examRecent.filter(x => !x.protocol), '查看旧版回顾') : '');
     const mirror = listOf(view.mirror).filter((m) => m && m.text);
     const out = [];
-    if (principles.length || taste.length || view.principlesAsOf || examLine || examDetails) {
+    if (view.toolUsage) out.push(toolUsageHtml(view.toolUsage, today));
+    if (view.exam?.total?.dayCount) out.push(memSection('记忆盲测', '<p class="section-sub">用当时的草稿预测你后来提出的要求。这里衡量预测准不准，不代表实际交付质量。</p>' + examLine + examDetails));
+    const oldExam = view.exam?.total?.dayCount ? '' : examLine + examDetails;
+    if (principles.length || taste.length || view.principlesAsOf || oldExam) {
       const list = principles.length ? `<ul class="prose-list">${principles.map((p) => principleHtml(p, today)).join('')}</ul>` : '<p class="section-sub">暂时没有通过跨日核验的判断原则。</p>';
       const when = dayOf(view.principlesAsOf);
       const refresh = view.principlesAsOf || taste.length ? '<button class="btn small" type="button" data-action="you-synthesize">重新整理判断原则</button>' : '';
-      out.push(section('你 · 怎么判断', list + refresh + examLine + examDetails, [principles.length + ' 条', when && principles.length ? '整理于 ' + when : ''].filter(Boolean).join(' · '), '判断原则', principles.length, '条'));
+      out.push(section('你 · 怎么判断', list + refresh + oldExam, [principles.length + ' 条', when && principles.length ? '整理于 ' + when : ''].filter(Boolean).join(' · '), '判断原则', principles.length, '条'));
     }
+    const queue = reviewQueueHtml([
+      ['decision', '决定待核对', pendingDecisions, '只确认选了什么。原因和放弃项仅供核对。'],
+      ['promise', '承诺待确认', listOf(ledger.unconfirmed).filter(e => e?.what), '请核对谁答应谁、完成情况和约定日期。若缺少具体称呼，可以补全后确认。'],
+      ['name', '称呼待核对', pendingPeople, '只确认称呼。角色和谈话内容需要另外核实。'],
+      ['topic', '话题待核对', pendingTopics, '确认或排除某次谈话的内容，不影响称呼。'],
+    ], today, section);
+    if (queue) out.push(queue);
     const corrections = taste.reduce((n, g) => n + g.items.length, 0);
     if (corrections) out.push(section('你 · 纠正过的', '<p class="section-sub">引号内是当时的输入，箭头后是系统推断。仅限当次的要求不用于以后交付。</p>' + tasteHtml(taste, today), `${corrections} 条`, '历史纠正', corrections, '条'));
     const pending = listOf(view.unverifiedTaste).filter(g => g?.items?.length);
     if (pending.length) out.push(`<details class="fold"><summary>待核对的旧推断和认字结果（${pending.reduce((n, g) => n + g.items.length, 0)} 条）</summary><p class="section-sub">仅供回看，不用于个人判断、交付检查或盲测。</p>${tasteHtml(pending, today)}</details>`);
-    if (people.length) out.push(section('人', `<div class="people">${people.map((c) => personHtml(c, today)).join('')}</div>`, `${people.length} 人`, '往来人物', people.length, '人'));
-    if (pendingPeople.length) out.push(`<details class="fold"><summary>称呼待核对（${pendingPeople.length} 条）</summary><p class="section-sub">输入记录不足以确认这些称呼，助手不会按已确认的人物引用。</p><div class="rows">${pendingPeople.map(c => personHtml(c, today)).join('')}</div></details>`);
+    if (named.length) {
+      const cards = people.length ? `<div class="people">${people.map(c => personHtml(c, today)).join('')}</div>` : '';
+      const names = namesOnly.map(c => {
+        const id = listOf(c.evidence)[0];
+        const text = esc(c.name) + verifiedMark(c);
+        return id ? `<button type="button" class="ref" data-atom="${esc(id)}">${text}</button>` : `<span class="ref">${text}</span>`;
+      }).join('');
+      const extra = names ? `<details class="fold names-only"><summary>仅核实称呼，暂无已核话题（${namesOnly.length} 人）</summary><div class="fold-body refs">${names}</div></details>` : '';
+      out.push(section('人', cards + extra, `${people.length} 人有已核话题`, '往来人物', people.length, '人'));
+    }
     if (waiting.length || owed.length) out.push(section('账', ledgerHtml({ waitingFor: waiting, owedByMe: owed }, today), '', '待办往来', waiting.length + owed.length, '项'));
-    const unconfirmed = listOf(ledger.unconfirmed);
-    if (unconfirmed.length) out.push(`<details class="fold"><summary>对象待确认（${unconfirmed.length} 条）</summary><p class="section-sub">尚无法核实承诺或对象，暂不计入待办往来。</p><div class="rows">${unconfirmed.map(e => ledgerRowHtml(e, today)).join('')}</div></details>`);
     if (decisions.length) out.push(section('决定', `<div class="rows">${decisions.map((d) => decisionRowHtml(d, today)).join('')}</div>`, `${decisions.length} 条`, '已做决定', decisions.length, '条'));
-    if (pendingDecisions.length) out.push(`<details class="fold"><summary>决定待核对（${pendingDecisions.length} 条）</summary><p class="section-sub">未找到足够的本人输入依据。保留来源供回看，助手不会当作已做决定。</p><div class="rows">${pendingDecisions.map(d => decisionRowHtml(d, today)).join('')}</div></details>`);
     if (r && numOr0(r.activeDays) > 0) out.push(memSection('节奏', rhythmHtml(r), numOr0(r.windowDays) > 0 ? `近 ${numOr0(r.windowDays)} 天` : ''));
     if (view.shift) out.push(memSection('你 · 变化', shiftHtml(view.shift), '按月'));
     if (mirror.length) out.push(section('镜子 · 每周照一次', `<p class="section-sub">当前卡住的事、在等的答复和跨天反复提出的纠正。</p><div class="rows">${mirror.map((m) => mirrorRowHtml(m)).join('')}</div>`, '', '每周观察', mirror.length, '条'));
@@ -830,7 +912,13 @@
     if (m.things.length) out.push(section('记得的事', thingsHtml(m.things, m.hidden, today), `${m.things.length} 件`, '近期事项', m.things.length, '件'));
     out.push(insightsHtml(m, today, modelOn, section));
     if (m.skills.length) out.push(skillsHtml(m, today, section));
-    const updated = Number.isFinite(m.updatedAt) ? '更新于 ' + esc(relTime(m.updatedAt, Date.now())) : '';
+    const stamps = [['短摘要', m.latestSummaryAt], ['项目进度', m.progressUpdatedAt], ['判断原则', m.atoms?.principlesAsOf]];
+    const updated = stamps.some(([, value]) => value !== undefined)
+      ? `<span class="memory-stamps">${stamps.map(([label, value]) => {
+        const ms = typeof value === 'number' ? value : Date.parse(value);
+        return `<span>${label} ${Number.isFinite(ms) ? esc(whenLabel(ms, today)) : '暂无'}</span>`;
+      }).join('')}</span>`
+      : Number.isFinite(m.updatedAt) ? '最近更新 ' + esc(relTime(m.updatedAt, Date.now())) : '';
     if (m.hasAny && index.length) {
       const r = m.atoms?.rhythm;
       const hours = r?.activeDays > 0 ? listOf(r.hourHistogram).map(v => numOr0(v) / r.activeDays) : [];
@@ -879,6 +967,8 @@
     return [
       `<p class="sheet-note">${esc(head)}</p>`,
       atom.unconfirmed ? `<p class="sheet-note">待核对 · ${esc(atom.reviewReason || '本人输入依据不足')}</p>` : '',
+      atom.manualVerified ? `<p class="sheet-note">本人核实${atom.type === 'decide' ? '了所选事项，原因和放弃项仅供核对' : atom.type === 'person' ? '了称呼' : '了承诺'}。</p>` : '',
+      atom.topicManualVerified ? '<p class="sheet-note">话题已由本人核实。</p>' : atom.detail?.topic && atom.topicVerified === false ? '<p class="sheet-note">话题待核对。</p>' : '',
       `<div class="md lead-md sheet-lead"><p>${inlineMd(atom.text)}</p></div>`,
       detail ? `<section class="sheet-section"><h3>细节</h3>${detail}</section>` : '',
       atom.source ? `<section class="sheet-section"><h3>来源</h3><p class="sheet-note">${esc(atom.source)}</p></section>` : '',
@@ -937,17 +1027,46 @@
   /** AI 整理这一会儿卡住了的原因：模型额度用完 / 网络不通，都先停着、恢复后自动补上；没卡着返回空 */
   function analysisBlockText(a) {
     if (!a) return '';
-    if (a.blocked === 'quota') return '模型额度用完了，AI 整理先停着；额度恢复后自动补上。';
+    if (a.blocked === 'quota' || a.code === 'LLM_QUOTA') return '模型额度用完了，AI 整理先停着；额度恢复后自动补上。';
     if (a.offline) return '网络不通，AI 整理先停着，恢复后会自动补上。';
     return '';
   }
 
+  function analysisIssue(a) {
+    if (!a) return '';
+    const blocked = analysisBlockText(a);
+    const failed = numOr0(a.failedSummaries);
+    if (failed) return blocked + `${fmtCount(failed)} 份摘要请求被模型拒绝，已暂停自动重试。可以手动重试。`;
+    if (blocked) return blocked;
+    if (a.skipped === 'backoff') return '尚未重试，请稍后再试。';
+    if (a.skipped === 'summarizer-disabled') return '尚未启用整理，请检查模型设置。';
+    const error = a.last_error || a.error || listOf(a.errors)[0];
+    if (error) return `上次整理未完成，${clip(String(error), 80)}`;
+    if (a.ok === false || a.skipped) return '本次未完成整理，请检查模型设置和连接。';
+    return '';
+  }
+
+  function summaryIssue(r) {
+    const skipped = listOf(r.skipped);
+    if (!skipped.length) return r.summarized ? '' : '没有生成新摘要。';
+    const reason = String(skipped[0]).split(': ').pop();
+    const why = {
+      paused: '模型已拒绝请求，已暂停自动重试', LLM_HTTP: '模型请求未通过，请检查配置',
+      LLM_NETWORK: '网络连接失败', LLM_TIMEOUT: '请求超时', LLM_QUOTA: '模型额度用完了', empty: '没有可整理的内容',
+    };
+    return `${r.summarized ? `已生成 ${fmtCount(r.summarized)} 份，` : ''}${skipped.length} 份摘要未生成，${why[reason] || '请检查模型设置和连接'}。`;
+  }
+
   /** AI 整理的排队情况（/api/analysis/status），一句人话：只有 10 分钟摘要按「段」数 */
   function backlogText(a) {
+    if (!a) return '暂时读不到整理进度。';
+    const issue = analysisIssue(a);
+    if (issue) return issue;
     const segs = Number(a && a.pending && a.pending.summaries10) || 0;
     const rest = Math.max(0, (Number(a && a.total) || 0) - segs);
     if (segs) return `还有 ${fmtCount(segs)} 段记录等 AI 整理。`;
     if (rest) return '记录都整理好了，AI 正在更新回顾和记忆。';
+    if (a.running) return '正在整理，请稍后查看。';
     return 'AI 已经整理完全部记录。';
   }
 
@@ -1300,7 +1419,7 @@
     esc, stripFrontmatter, inlineMd, mdToHtml, splitSections, sectionKind, listItems, statusTone, parseTaskLine,
     splitNextStep, ongoingFrom, nextThings, summaryFileStartMs, describeDay, backlogText, appsInRange, buildChapters, itemKey, itemAt,
     keyCombo, describeEvent, eventText,
-    snippet, highlight, eventHits, ribbonColumns, ribbonBars, pickPins, vividColor, parseRoute, routeUrl, atomSections, atomDetailHtml, examTodayHtml, analysisBlockText, shiftHtml, lanesHtml, memoryHtml,
+    snippet, highlight, eventHits, ribbonColumns, ribbonBars, pickPins, vividColor, parseRoute, routeUrl, atomSections, atomDetailHtml, examTodayHtml, analysisBlockText, summaryIssue, shiftHtml, lanesHtml, memoryHtml,
   };
   if (typeof document === 'undefined' || !document.getElementById('main')) return;
 
@@ -1831,11 +1950,8 @@
     const a = state.analysis;
     if (state.status && modelOn() && a) {
       const pending = Number(a.total) || 0;
-      let line = backlogText(a);
-      const blocked = analysisBlockText(a);
-      if (blocked) line = blocked;
-      else if (a.last_error) line = `上次整理没成功：${clip(a.last_error, 80)}`;
-      const retry = pending || a.last_error ? '<div class="stack"><button class="btn small" type="button" data-action="analysis-retry">现在整理</button></div>' : '';
+      const line = backlogText(a);
+      const retry = pending || a.last_error ? `<div class="stack"><button class="btn small" type="button" data-action="analysis-retry">${a.failedSummaries ? '手动重试' : '现在整理'}</button></div>` : '';
       out.push(`<div class="sep"></div><p>${esc(line)}</p>${retry}`);
     }
     out.push('<div class="foot"><a class="link" href="/?view=settings#recording" data-nav="settings">记录设置</a><span class="muted">数据只在这台 Mac 上</span></div>');
@@ -1961,10 +2077,12 @@
     await busy(btn, async () => {
       try {
         const r = await api('/api/analysis/retry', { method: 'POST', body: {} });
-        const result = r.result || {};
-        if (result.code === 'LLM_QUOTA') toast('模型额度还是不够，恢复后会自动补上', { bad: true });
-        else if (result.offline) toast('网络还是不通，恢复后会自动补上', { bad: true });
-        else toast(result.remaining ? `整理了一部分，还剩 ${result.remaining} 段` : '整理完了');
+        const result = r.result;
+        const issue = analysisIssue(result);
+        if (issue) toast(issue, { bad: true });
+        else if (result?.remaining > 0) toast(`还有 ${fmtCount(result.remaining)} 项待整理`);
+        else if (result?.ok && result.remaining === 0) toast('整理完了');
+        else toast('暂时无法确认整理结果', { bad: true });
       } catch (err) {
         fail(err);
       }
@@ -2575,7 +2693,7 @@
     const apps = (item.apps || []).slice(0, 8);
     let note = '下面是记下的原始动作。接上模型后，AI 会把每 10 分钟写成一句话。';
     if (live) note = `这一段还在进行，已经记下 ${fmtCount(item.eventCount)} 条记录。${modelOn() ? '结束后 AI 会把它写成一句话。' : ''}`;
-    else if (modelOn()) note = 'AI 还没有整理这一段。可以现在整理，也可以等它自己补上。';
+    else if (modelOn()) note = '这一段还没有摘要。可以现在整理，也可以在记录状态中查看进度。';
     let act = '';
     if (!live && modelOn()) act = '<button class="btn primary small" type="button" data-action="summarize-now">现在整理</button>';
     else if (!modelOn()) act = '<a class="btn small" href="/?view=settings#model" data-nav="settings">设置模型</a>';
@@ -2689,12 +2807,9 @@
     await busy(btn, async () => {
       try {
         const r = await api('/api/summarize/run', { method: 'POST', body: item.segments.length === 1 ? { segment: item.segments[0] } : {} });
-        if (!r.summarized) {
-          const why = Array.isArray(r.skipped) && r.skipped.length ? `：${clip(String(r.skipped[0]), 60)}` : '';
-          toast(`这一段没有整理出东西${why}`);
-          return;
-        }
-        toast('整理好了');
+        const issue = summaryIssue(r);
+        toast(issue || `本轮生成了 ${fmtCount(r.summarized)} 份摘要`, { bad: !!issue });
+        if (!r.summarized) return;
         await softRender();
         const again = state.day && findItem(state.day, `r:${item.segments[0]}`);
         if (again && sheetLayer()) openItem(again);
@@ -2980,6 +3095,8 @@
     const groups = (mem.groups || []).map((g) => ({ ...g, tasks: g.tasks || [] }));
     state.memory = {
       updatedAt: Date.parse(m.updatedAt || ''),
+      progressUpdatedAt: m.progressUpdatedAt,
+      latestSummaryAt: m.latestSummaryAt,
       hasAny: Boolean(m.hasSummary || m.hasMemory) || Boolean(mem.atomsView && mem.atomsView.count > 0),
       ongoing: ongoingFrom(m.summaryMarkdown).map((t) => ({ ...t, ref: findGroup(groups, t) })),
       things: memoryThings(groups),
@@ -2989,7 +3106,11 @@
       atoms: mem.atomsView || null,
     };
     document.title = '记忆 · Chronicle';
+    const expanded = new Set(quiet ? $$('details[data-review-group][open]', main).map(d => d.dataset.reviewGroup) : []);
+    const names = new Map(quiet ? $$('[data-review-who]', main).map(el => [el.closest('.review-row').dataset.reviewKey, el.value]) : []);
     main.innerHTML = memoryHtml(state.memory, { animate: !quiet, today: state.today, modelOn: modelOn() });
+    for (const fold of $$('details[data-review-group]', main)) fold.open = expanded.has(fold.dataset.reviewGroup);
+    for (const el of $$('[data-review-who]', main)) el.value = names.get(el.closest('.review-row').dataset.reviewKey) || '';
   }
 
   function openMemoryRow(key) {
@@ -3093,7 +3214,45 @@
     }
   }
 
-  /** 镜子里「同一类纠正出现了 N 次」→ 重新整理「怎么判断」 */
+  /** 只提交所点的那条记录。保留展开的分组，方便接着核对。 */
+  async function reviewAtom(btn) {
+    const action = btn.dataset.feedback;
+    const row = btn.closest('.review-row');
+    const reviewKey = row?.dataset.reviewKey;
+    if (!reviewKey) return toast('这条记录缺少核对依据，请刷新后再试。', { bad: true });
+    const input = $('[data-review-who]', row);
+    const body = { action, ids: [btn.dataset.atom], reviewKey };
+    if (action === 'verify' && input) {
+      body.who = input.value.trim();
+      if (!body.who || body.who.length > 40) {
+        input.focus();
+        return toast('请填写具体称呼，最多 40 字。', { bad: true });
+      }
+    }
+    const dismiss = action === 'deny' || action === 'dismiss-topic';
+    if (dismiss && !await confirmDialog({
+      title: action === 'dismiss-topic' ? '排除这条话题？' : '排除这条记忆？',
+      body: action === 'dismiss-topic' ? '这条话题将被移除，已核实的称呼会保留。' : '排除后这条记忆不再出现。原始记录会保留。',
+      confirm: '排除', danger: true,
+    })) return;
+    const actions = $$('[data-feedback], [data-review-who]', row);
+    for (const el of actions) el.disabled = true;
+    try {
+      const r = await busy(btn, () => api('/api/memory/feedback', { method: 'POST', body }));
+      if (r.error || (action !== 'deny' && !r.reviewed)) throw new Error(r.error || '核对结果未保存，请刷新后再试。');
+      toast(dismiss ? '已排除这一条' : '已核实这一条');
+      if (state.route.view === 'memory') await softRender();
+    } catch (err) {
+      if (err.status === 409) toast('这条记录已变化，操作未保存。请刷新后重新核对。', {
+        bad: true, action: { label: '刷新', run: () => softRender() },
+      });
+      else fail(err);
+    } finally {
+      for (const el of actions) el.disabled = false;
+    }
+  }
+
+  /** 重新整理「怎么判断」 */
   async function synthesizeYou(btn) {
     try {
       const r = await busy(btn, () => api('/api/memory/you', { method: 'POST' }));
@@ -3408,9 +3567,6 @@
     const a = state.analysis;
     if (!modelOn()) return m && !m.hasKey && !m.keyOptional ? '先选一个服务商，填上 API Key。' : '打开以后，每 10 分钟写成一句话，每 6 小时写一段回顾。';
     if (!a) return '每 10 分钟写成一句话，每 6 小时写一段回顾。';
-    const blocked = analysisBlockText(a);
-    if (blocked) return blocked;
-    if (a.last_error) return `上次没成功：${clip(a.last_error, 80)}`;
     return backlogText(a);
   }
 
@@ -3419,7 +3575,7 @@
     const head = '<h2>AI 整理</h2><p class="section-sub">发给模型的只有文字记录，没有截图。可以用你自己的 API Key，也可以用本机的 Ollama，数据不出这台 Mac。</p>';
     if (!m) return `<section class="set-group" id="model">${head}<div class="card"><p class="rule-empty">读不到模型设置。</p></div></section>`;
     const a = state.analysis;
-    const retry = modelOn() && a && (Number(a.total) || a.last_error) ? '<button class="btn small" type="button" data-action="analysis-retry">现在整理</button>' : '';
+    const retry = modelOn() && a && (Number(a.total) || a.last_error) ? `<button class="btn small" type="button" data-action="analysis-retry">${a.failedSummaries ? '手动重试' : '现在整理'}</button>` : '';
     return `<section class="set-group" id="model">${head}`
       + `<div class="card">${rowHtml({ label: '用 AI 整理记录', desc: esc(modelStatusText()), side: `${retry}${switchHtml('enabled', m.enabled === true, '用 AI 整理记录', 'data-model')}` })}</div>`
       + `<div class="card"><form class="form" id="model-form" novalidate>${modelFormHtml()}</form></div></section>`;
@@ -3652,6 +3808,7 @@
     },
     'insight-gen': (btn) => generateInsight(btn),
     'atom-deny': (btn) => denyAtom(btn),
+    'atom-review': (btn) => reviewAtom(btn),
     'you-synthesize': (btn) => synthesizeYou(btn),
     copy: (btn) => copyFrom(btn),
     'mirror-verdict': (btn) => mirrorVerdict(btn),
@@ -3692,6 +3849,7 @@
     const preset = t.closest('[data-preset]');
     if (preset) return pickPreset(preset.dataset.preset);
     const act = t.closest('[data-action]');
+    if (act?.disabled) return;
     if (act && !act.disabled && Object.prototype.hasOwnProperty.call(ACTIONS, act.dataset.action)) return ACTIONS[act.dataset.action](act);
     const atom = t.closest('[data-atom]');
     if (atom) return openAtom(atom.dataset.atom);

@@ -38,10 +38,10 @@ say ""
 
 # ---------- ① 环境检查（node / npm / swiftc） ----------
 missing=0
-if command -v node >/dev/null 2>&1; then
+if command -v node >/dev/null 2>&1 && node -e 'process.exit(parseInt(process.versions.node, 10) >= 20 ? 0 : 1)'; then
   say "✓ Node.js：$(node --version)"
 else
-  say "✗ 未找到 Node.js（Chronicle 需要 Node.js 20 或更高版本，推荐 24 版）"
+  say "✗ 请安装 Node.js（运行环境）20 版或更高版本，推荐 24 版。"
   say "  请安装：https://nodejs.org/zh-cn  或用 Homebrew：brew install node"
   missing=1
 fi

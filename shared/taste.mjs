@@ -125,28 +125,35 @@ export function validateTasteIssues(raw, { draft = '', principles = [], taste = 
  * 品味检查：拿本人的规则和纠正对照一份草稿。
  * 没有记忆时跳过，新工具不判作通过。省略 task 的旧调用保持兼容。
  * @param {string} home 数据目录
- * @param {{task?:string, draft:string, domain?:string, llm:Function, atoms?:object[]|null, retryInvalid?:boolean}} p
+ * @param {{task?:string, cwd?:string, draft:string, domain?:string, llm:Function, atoms?:object[]|null, retryInvalid?:boolean}} p
  * @returns {Promise<{pass:boolean, issues:object[], skipped?:string, unparsed?:boolean, checklist?:string[]}>}
  */
-export async function tasteCheck(home, { task, draft = '', domain = '', llm, atoms = null, retryInvalid = false } = {}) {
+export async function tasteCheck(home, { task, cwd = '', draft = '', domain = '', llm, atoms = null, retryInvalid = false } = {}) {
   const strict = task !== undefined;
   const all = atoms || listAtoms(home);
   // 新工具在本机先选取依据，不能把全库纠正交给模型再筛。旧入口仍按领域取用。
   // 按本次需求选主题。草稿可能引用别的业务或格式示例，不能据此扩大项目范围。
-  const score = strict ? relevance(task) : null;
-  const scope = strict && projectScope(task, all, parseMemoryDocument(loadMemory(home).memoryMd));
+  const scope = strict && projectScope(task, all, parseMemoryDocument(loadMemory(home).memoryMd), cwd);
+  const score = scope && scope.score;
   const principles = (loadPrinciples(home, { atoms: all })?.principles || [])
-    .filter(p => !score || (scope.relevantProject(principleText(p)) && (p.scope === 'general' || score(p.context || p.text))));
-  const signals = all.filter(eligibleSignal).filter(a => {
-    if (!score) return true;
-    if (isTemporarySignal(a) || !scope.relevantProject(a.text + ' ' + a.detail.situation, a.about)) return false;
-    if (feedbackScore(score, a)) return true;
+    .filter(p => !score || (scope.relevantProject(principleText(p))
+      && ((p.scope === 'general' && p.basis === 'stated') || score(p.context || p.text))));
+  const want = String(domain ?? '').trim();
+  const rank = a => {
+    if (isTemporarySignal(a) || !scope.relevantProject(a.text + ' ' + a.detail.situation, a.about)) return 0;
+    if (a.detail.kind !== 'corrected' || (want && (a.detail.domain || '其他') !== want)) return 0;
     // 曾明确纠正过的用词在草稿中原样重现，也可以就地核对。
     const banned = a.text.match(/(?:别用|不用|不要用|避免使用|禁用)[「“『"]([^」”』"\n]{3,40})[」”』"]/u);
-    return !!banned && draft.includes(banned[1]);
-  });
-  const taste = trustedTaste(deriveTaste(signals))
-    .filter(d => !String(domain ?? '').trim() || d.domain === String(domain).trim());
+    return banned && draft.includes(banned[1]) ? Infinity : feedbackScore(score, a);
+  };
+  let signals = all.filter(eligibleSignal);
+  if (strict) {
+    // 先按相关性选，避免一次把多个领域的所有纠正发给模型，或被大量相近的近期记录挤掉。
+    signals = signals.map(atom => ({ atom, hits: rank(atom) })).filter(row => row.hits)
+      .sort((a, b) => b.hits - a.hits || b.atom.tsMs - a.atom.tsMs).slice(0, 8).map(row => row.atom);
+  }
+  const taste = trustedTaste(deriveTaste(signals, { perDomain: strict ? 8 : 5 }))
+    .filter(d => !want || d.domain === want);
   if (!principles.length && !taste.length) return { pass: !strict, issues: [], skipped: 'no-memory' };
   const { system, prompt } = buildTasteCheckPrompt({ principles, taste, task, draft, domain });
   const request = { system, prompt, maxTokens: TASTE_CHECK_MAX_TOKENS };

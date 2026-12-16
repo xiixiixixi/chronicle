@@ -312,7 +312,11 @@ export function listAtoms(home = chronicleHome(), { sinceMs } = {}) {
 /** 折叠规则（导出便于测试）：输入任意顺序的原子，输出有效清单。 */
 export function foldAtoms(list) {
   const byId = new Map();
-  for (const atom of list) if (!byId.has(atom.id)) byId.set(atom.id, atom);
+  for (const atom of list) {
+    // 同一编号可能被重新抽取，话题、承诺方向等细节会变化，不能拿第一版替代最新版。
+    const old = byId.get(atom.id);
+    if (!old || String(atom.extractedAt || '') > String(old.extractedAt || '')) byId.set(atom.id, atom);
+  }
   // 同一来源被重新抽取：只认 extractedAt 最新的那一批
   const latestBySource = new Map();
   for (const atom of byId.values()) {
@@ -335,8 +339,56 @@ export function foldAtoms(list) {
       dropped.add(hit.id);
     }
   }
-  return [...byId.values()].filter((a) => !dropped.has(a.id))
+  const current = [...byId.values()].filter((a) => !dropped.has(a.id))
     .sort((a, b) => a.tsMs - b.tsMs || a.device.localeCompare(b.device) || a.id.localeCompare(b.id));
+  return applyReviews(current);
+}
+
+// 核对记录独立追加，只存编号、被核对内容的指纹以及本人主动补全的称呼，不能当作偏好或新事件。
+// 姓名只核姓名，决定只核所选事项。承诺的方向、状态、约定日期或话题变更后须重新核对。
+const REVIEW_ACTIONS = new Set(['verify', 'verify-topic', 'dismiss-topic']);
+function reviewKey(a, action) {
+  const content = a.type === 'person' ? [a.detail.name, action === 'verify' ? '' : a.detail.topic]
+    : a.type === 'decide' ? a.detail.chosen || a.text : a.detail;
+  return createHash('sha256').update(JSON.stringify([a.id, a.type, content])).digest('hex');
+}
+const reviewSource = (id, action) => 'review:' + (action === 'verify' ? 'item:' : 'topic:') + id;
+function needsWho(a) {
+  return a?.type === 'promise' && isGenericCounterparty(a.detail?.who) && Boolean(a.detail?.what)
+    && ['owe', 'owed'].includes(a.detail.direction) && ['open', 'done'].includes(a.detail.status);
+}
+function canVerify(a, who = '') {
+  if (needsWho(a)) return typeof who === 'string' && who.length <= 40 && !isGenericCounterparty(who)
+    && /^[\p{L}\p{M}\d .·’'-]+$/u.test(who) && /\p{L}/u.test(who) && !sensitiveField.test(who);
+  if (who || !a?.unconfirmed) return false;
+  if (a.type === 'decide') return Boolean(a.detail?.chosen || a.text);
+  if (a.type === 'person') return !isGenericCounterparty(a.detail?.name);
+  return a.type === 'promise' && !isGenericCounterparty(a.detail?.who) && Boolean(a.detail?.what)
+    && ['owe', 'owed'].includes(a.detail.direction) && ['open', 'done'].includes(a.detail.status);
+}
+function applyReviews(current) {
+  const reviews = new Map();
+  const items = [];
+  for (const a of current) {
+    if (a.type !== 'fact' || a.by !== 'user' || !a.detail?.review) { items.push(a); continue; }
+    const r = a.detail.review;
+    if (REVIEW_ACTIONS.has(r.action) && a.source === reviewSource(r.target, r.action)) reviews.set(a.source, r);
+  }
+  if (!reviews.size) return items;
+  return items.map(a => {
+    const item = reviews.get(reviewSource(a.id, 'verify'));
+    if (item && canVerify(a, item.who) && item.key === reviewKey(a, item.action)) {
+      const { unconfirmed, reviewReason, relatedInput, ...original } = a;
+      a = { ...original, manualVerified: true, ...(item.who ? {
+        detail: { ...original.detail, who: item.who }, text: item.who + '：' + original.detail.what,
+      } : {}) };
+    }
+    const topic = reviews.get(reviewSource(a.id, 'verify-topic'));
+    if (!topic || a.type !== 'person' || !a.detail?.topic || topic.key !== reviewKey(a, topic.action)) return a;
+    if (topic.action === 'dismiss-topic') return { ...a, detail: { ...a.detail, topic: '' }, topicVerified: false };
+    if (a.unconfirmed || a.topicVerified !== false) return a;
+    return { ...a, topicVerified: true, topicManualVerified: true };
+  });
 }
 
 // ---------- 取用计数 ----------
@@ -486,8 +538,8 @@ export function derivePeople(atoms = [], { now = Date.now(), includeUnconfirmed 
   // 待核实的人物单独显示。不把未经确认的承诺带入人物卡，也不能用它刷新联系日期或算后续。
   const pending = includeUnconfirmed ? atoms.filter(a => a.type === 'person' && a.unconfirmed).map(a => ({
     name: a.detail?.name || a.text, roles: [], lastSeen: a.t, days: 0, stale: false,
-    topics: a.detail?.topic ? [{ text: a.detail.topic, t: a.t, kind: 'topic', followUp: false, atomId: a.id }] : [],
-    evidence: [a.id], unconfirmed: true, reviewReason: a.reviewReason,
+    topics: a.detail?.topic ? [{ text: a.detail.topic, t: a.t, kind: 'topic', followUp: false, atomId: a.id, topicVerified: false, reviewKey: reviewKey(a, 'verify-topic') }] : [],
+    evidence: [a.id], atomId: a.id, unconfirmed: true, reviewReason: a.reviewReason, canVerify: canVerify(a), reviewKey: reviewKey(a, 'verify'),
   })) : [];
   atoms = atoms.filter(a => !a.unconfirmed && (a.type === 'person' ||
     (a.type === 'promise' && !isGenericCounterparty(a.detail?.who))));
@@ -509,7 +561,8 @@ export function derivePeople(atoms = [], { now = Date.now(), includeUnconfirmed 
       if (atom.roleVerified !== false && atom.detail.role && !card.roles.includes(atom.detail.role)) card.roles.push(atom.detail.role);
       if (atom.detail.topic && (atom.topicVerified !== false || includeUnconfirmed)) card.topics.push({
         text: atom.detail.topic, t: atom.t, tsMs: atom.tsMs, atomId: atom.id, kind: 'topic',
-        ...(atom.topicVerified === false ? { topicVerified: false } : {}),
+        ...(atom.topicVerified === false ? { topicVerified: false, reviewKey: reviewKey(atom, 'verify-topic') } : {}),
+        ...(atom.topicManualVerified ? { manualVerified: true } : {}),
       });
     } else if (atom.type === 'promise') {
       const card = cardFor(atom.detail.who);
@@ -517,6 +570,7 @@ export function derivePeople(atoms = [], { now = Date.now(), includeUnconfirmed 
       card.topics.push({
         text: `${atom.detail.direction === 'owe' ? '我答应了' : '对方答应了'}：${atom.detail.what}`,
         t: atom.t, tsMs: atom.tsMs, atomId: atom.id, kind: atom.detail.direction === 'owe' ? 'owe' : 'owed',
+        ...(atom.manualVerified ? { manualVerified: true } : {}),
       });
     }
   }
@@ -525,7 +579,8 @@ export function derivePeople(atoms = [], { now = Date.now(), includeUnconfirmed 
     // 话题去重（同一个人同一件事说了两次算一个），再按新→旧
     const merged = [];
     for (const topic of card.topics.sort(newestFirst)) {
-      if (merged.some((m) => textSimilarity(m.text, topic.text) >= 0.7)) continue;
+      // 候选逐条核对，不能合并到别的记录或挤掉已有证据的话题。
+      if (topic.topicVerified !== false && merged.some((m) => m.topicVerified !== false && textSimilarity(m.text, topic.text) >= 0.7)) continue;
       merged.push(topic);
     }
     const topics = merged.map((topic) => {
@@ -533,7 +588,8 @@ export function derivePeople(atoms = [], { now = Date.now(), includeUnconfirmed 
       const followUp = topic.topicVerified !== false && card.topics.some((o) => o.topicVerified !== false && o.tsMs > topic.tsMs + 60_000 && o.kind === topic.kind && o.atomId !== topic.atomId
         && (textSimilarity(o.text, topic.text) >= 0.5));
       return { text: topic.text, t: topic.t, kind: topic.kind, followUp, atomId: topic.atomId,
-        ...(topic.topicVerified === false ? { topicVerified: false } : {}) };
+        ...(topic.manualVerified ? { manualVerified: true } : {}),
+        ...(topic.topicVerified === false ? { topicVerified: false, reviewKey: topic.reviewKey } : {}) };
     });
     let latest = 0;
     for (const atom of atoms) {
@@ -541,11 +597,13 @@ export function derivePeople(atoms = [], { now = Date.now(), includeUnconfirmed 
       if (personKey(atom.detail.name || atom.detail.who) !== personKey(card.name)) continue;
       card.days.add(dayOf(atom));
       card.evidence.push(atom.id);
+      if (atom.manualVerified) card.manualVerified = true;
       latest = Math.max(latest, atom.tsMs);
     }
     const lastSeen = new Date(latest).toISOString();
     out.push({
       name: card.name,
+      ...(card.manualVerified ? { manualVerified: true } : {}),
       roles: card.roles,
       lastSeen,
       days: card.days.size,
@@ -571,6 +629,7 @@ export function deriveLedger(atoms = [], { now = Date.now() } = {}) {
     if (!a.unconfirmed && !isGenericCounterparty(a.detail?.who)) entries.push(a);
     else unconfirmed.push({
       who: a.detail?.who || '', what: a.detail?.what || a.text, due: a.detail?.due || '', status: a.detail?.status,
+      direction: a.detail?.direction, canVerify: canVerify(a), needsWho: needsWho(a), reviewKey: reviewKey(a, 'verify'),
       since: a.t, atomId: a.id, unconfirmed: true, reviewReason: a.reviewReason || '称呼无法确定具体对象',
     });
   }
@@ -586,6 +645,7 @@ export function deriveLedger(atoms = [], { now = Date.now() } = {}) {
       what: entry.detail.what,
       due: entry.detail.due || '',
       direction: entry.detail.direction,
+      ...(entry.manualVerified ? { manualVerified: true } : {}),
       since: entry.t,
       // 没有约定日期、14 天没有新的说法：标「没下文」
       stalled: !entry.detail.due && now - entry.tsMs >= 14 * DAY_MS,
@@ -604,16 +664,19 @@ export function deriveLedger(atoms = [], { now = Date.now() } = {}) {
 export function deriveDecisions(atoms = [], { includeUnconfirmed = false } = {}) {
   const facts = atoms.filter((a) => a.type === 'fact');
   return atoms.filter((a) => a.type === 'decide' && (!a.unconfirmed || includeUnconfirmed)).map((a) => {
-    const revisit = (a.detail.dependsOn || []).some((dep) => facts.some((f) => f.tsMs > a.tsMs
+    // 自动归纳和本人核对只覆盖所选事项，不能连带认领推测的原因、备选和依赖。
+    const detail = a.basis === 'inferred' || a.manualVerified ? {} : a.detail;
+    const revisit = (detail.dependsOn || []).some((dep) => facts.some((f) => f.tsMs > a.tsMs
       && (f.detail.supersedes || []).some((s) => textSimilarity(s, dep) >= 0.7)));
     return {
       chosen: a.detail.chosen || a.text,
-      rejected: a.detail.rejected || '',
-      because: a.detail.because || '',
-      dependsOn: a.detail.dependsOn || [],
+      rejected: detail.rejected || '',
+      because: detail.because || '',
+      dependsOn: detail.dependsOn || [],
       t: a.t,
       status: a.unconfirmed ? 'unconfirmed' : revisit ? 'revisit' : 'open',
-      ...(a.unconfirmed ? { unconfirmed: true, reviewReason: a.reviewReason } : {}),
+      ...(a.unconfirmed ? { unconfirmed: true, reviewReason: a.reviewReason, canVerify: canVerify(a), reviewKey: reviewKey(a, 'verify') } : {}),
+      ...(a.manualVerified ? { manualVerified: true } : {}),
       ...(a.unconfirmed && a.relatedInput ? { relatedInput: true } : {}),
       atomId: a.id,
     };
@@ -1014,8 +1077,33 @@ export function importUserNotes(home = chronicleHome(), { now = new Date() } = {
  * 否认 = 追加一条 signal（detail.denies = 这些 id），被否认的原子从此不进任何视图；认可只计数。
  * @returns {{atom?:object, usage:object}}
  */
-export function memoryFeedback(home = chronicleHome(), { action, ids = [], text = '', title = '', verdict = '' } = {}) {
+export function memoryFeedback(home = chronicleHome(), { action, ids = [], text = '', title = '', verdict = '', reviewKey: expected, who = '' } = {}) {
   const list = [...new Set((Array.isArray(ids) ? ids : []).filter((x) => typeof x === 'string' && /^[\w-]+:\d+:[0-9a-f]{8}$/.test(x)))].slice(0, 20);
+  let target;
+  if (REVIEW_ACTIONS.has(action) || (action === 'deny' && expected !== undefined)) {
+    if (list.length !== 1 || ids.length !== 1) return { error: '一次只能核对一条记录' };
+    target = listAtoms(home).find(a => a.id === list[0]);
+    const topic = action === 'verify-topic' || action === 'dismiss-topic';
+    const pending = topic ? target?.type === 'person' && !target.unconfirmed && target.detail?.topic && target.topicVerified === false
+      : target?.unconfirmed || needsWho(target);
+    if (!pending || expected !== reviewKey(target, topic ? 'verify-topic' : 'verify')) {
+      return { error: '内容已变化，请刷新后重新核对', code: 'STALE_REVIEW' };
+    }
+  }
+  if (REVIEW_ACTIONS.has(action)) {
+    const supplied = typeof who === 'string' ? who.trim() : '';
+    if (action === 'verify' ? !canVerify(target, supplied) : supplied) {
+      return { error: needsWho(target) ? '请填写对方的具体称呼，最多 40 字' : '这条记录暂时不能这样核实' };
+    }
+    const now = new Date();
+    const atom = normalizeAtom({ type: 'fact', statement: '本人核对记录' }, {
+      device: deviceId(home), source: reviewSource(target.id, action), by: 'user',
+      range: { startMs: now.getTime() }, extractedAt: now.toISOString(),
+    });
+    atom.detail.review = { target: target.id, action, key: expected, ...(supplied ? { who: supplied } : {}) };
+    appendAtoms(home, [atom]);
+    return { reviewed: true };
+  }
   if (action === 'task') {
     // 镜子里对一件卡住的事表个态：还做 / 不做了 / 早做完了 → 一条事实原子，之后镜子不再催这件事
     const name = str(title, 120);

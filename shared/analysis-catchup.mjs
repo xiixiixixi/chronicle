@@ -96,6 +96,7 @@ export function pendingAnalysisCounts(home = chronicleHome(), { now = new Date()
     insights: state.pending_insights.length,
     pending10: summary.pending10,
     pending6h: summary.pending6h,
+    failedSummaries: summary.failedSummaries,
   };
 }
 
@@ -126,6 +127,7 @@ export function computeAnalysisStatus(home = chronicleHome(), { now = new Date()
       insights: pending.insights,
     },
     total,
+    failedSummaries: pending.failedSummaries,
     last_run_at: state.last_run_at,
     last_success_at: state.last_success_at,
     last_error: state.last_error,
@@ -193,6 +195,11 @@ export function runAnalysisCatchUp(home = chronicleHome(), {
     }
 
     const before = pendingAnalysisCounts(home, { now: nowDate });
+    if (!force && before.failedSummaries && pendingAnalysisTotal(before) === before.failedSummaries) {
+      const error = pausedMessage(before.failedSummaries);
+      return { ok: false, skipped: 'paused', error, code: 'ANALYSIS_PARTIAL', reason, remaining: before.failedSummaries,
+        failedSummaries: before.failedSummaries, errors: [error] };
+    }
     if (pendingAnalysisTotal(before) === 0) {
       state.last_run_at = nowDate.toISOString();
       state.last_success_at = nowDate.toISOString();
@@ -210,7 +217,7 @@ export function runAnalysisCatchUp(home = chronicleHome(), {
     let offlineError = '';
     const errors = [];
     const summary = await summarizePending(home, {
-      env, fetchImpl, sleep, log, maxDurationMs, consolidate: false,
+      env, fetchImpl, sleep, log, maxDurationMs, consolidate: false, retryFailed: force,
     });
     if (summary.offline) {
       offline = true;
@@ -261,6 +268,7 @@ export function runAnalysisCatchUp(home = chronicleHome(), {
       try {
         const exams = await runPendingExams(home, { cfg, env, fetchImpl, log, now: nowDate });
         examsDone = exams.days.length;
+        if (exams.failures) errors.push(`${exams.failures} 天盲测未完成`);
         // 断网 / 额度用完：这一轮考试到此为止，跟着退避
         if (exams.halted) {
           offline = true;
@@ -327,6 +335,10 @@ export function runAnalysisCatchUp(home = chronicleHome(), {
 
     const after = pendingAnalysisCounts(home, { now: nowDate });
     const remaining = pendingAnalysisTotal(after);
+    if (after.failedSummaries) errors.unshift(pausedMessage(after.failedSummaries));
+    if (!summary.offline && summary.skipped.length > after.failedSummaries) {
+      errors.push(`${summary.skipped.length - after.failedSummaries} 份摘要未生成，请检查模型配置和连接`);
+    }
     const finishDate = injectedNow ? nowDate : new Date();
     const finishMs = finishDate.getTime();
     state.last_run_at = finishDate.toISOString();
@@ -345,21 +357,27 @@ export function runAnalysisCatchUp(home = chronicleHome(), {
       state.last_error = offlineError || '网络不可用';
       state.last_error_code = offlineCode || 'LLM_NETWORK';
       state.next_retry_at = isoAt(finishMs + nextBackoffMs(state.consecutive_failures));
+    } else if (errors.length) {
+      state.consecutive_failures = Number(state.consecutive_failures || 0) + 1;
+      state.last_error = errors[0];
+      state.last_error_code = 'ANALYSIS_PARTIAL';
+      state.next_retry_at = remaining > after.failedSummaries ? isoAt(finishMs + 60_000) : null;
     } else {
       state.consecutive_failures = 0;
-      state.last_success_at = finishDate.toISOString();
-      state.last_error = errors[0] || '';
-      state.last_error_code = errors.length ? 'ANALYSIS_PARTIAL' : '';
+      if (!remaining) state.last_success_at = finishDate.toISOString();
+      state.last_error = '';
+      state.last_error_code = '';
       // 仍有剩余（预算用尽/历史积压）→ 1 分钟后继续；否则完全空闲。
       state.next_retry_at = remaining > 0 ? isoAt(finishMs + 60_000) : null;
     }
     saveAnalysisState(home, state);
     return {
-      ok: !offline,
+      ok: !offline && !errors.length,
       reason,
       offline,
-      error: offlineError || undefined,
-      code: offlineCode || undefined,
+      error: offlineError || state.last_error || undefined,
+      code: offlineCode || state.last_error_code || undefined,
+      failedSummaries: after.failedSummaries,
       summarized10: summary.summarized10,
       summarized6h: summary.summarized6h,
       consolidated: memoryConsumed,
@@ -374,6 +392,10 @@ export function runAnalysisCatchUp(home = chronicleHome(), {
   })().finally(() => { inFlight.delete(key); });
   inFlight.set(key, task);
   return task;
+}
+
+function pausedMessage(n) {
+  return `${n} 份摘要的请求被模型拒绝，已暂停重复提交。其他时段会继续处理，可手动重试。`;
 }
 
 export function analysisCatchUpRunning(home = chronicleHome()) {

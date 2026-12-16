@@ -79,17 +79,44 @@ function relatedDecision(a, inputs) {
 
 function supportsPromise(d, sentence, name) {
   // 事项、对象、方向必须一致。“已答应”仍是约定，不能据此销账。
-  if (/还没|尚未|未完成|没有|(?:不|没)(?:会|承诺|答应|负责|再|给|发|交付)/.test(sentence)) return false;
-  const before = sentence.slice(0, sentence.indexOf(name));
-  const after = sentence.slice(before.length + name.length);
-  const mine = /我(?:们)?[^,。!;]{0,12}(?:答应|承诺|会|给|帮|替|负责)/.test(before)
-    || /^[, ]*我(?:们)?(?:会|来|负责|明天|今天|答应|承诺|给|已)/.test(after);
-  const theirs = /^[^,。!;]{0,8}(?:答应|承诺|会|负责|给我|帮我|说好|已)/.test(after) || /我(?:已(?:经)?)?收到/.test(before);
-  if (d.direction === 'owe' ? !mine : mine || !theirs) return false;
+  if (/还没|尚未|未完成|没有|转述|转告|督促|委托|询问|催促|提醒|(?<!申)请|让|(?:不|没)(?:会|承诺|答应|负责|再|给|发|交付)/.test(sentence)) return false;
+  // 模型附加的具体日期也必须能在同一分句核对。相对日期留给本人核实。
+  if (d.due) {
+    const dates = [...sentence.matchAll(/(?<!\d)(\d{4})[-年/.](\d{1,2})[-月/.](\d{1,2})(?!\d)/g)];
+    if (dates.length !== 1 || dates[0].slice(1).map(x => x.padStart(2, '0')).join('-') !== d.due) return false;
+  }
+  // 事项须在句尾，称呼和事项之间仅可有时间、直接承诺动作与明确的收件人。
+  let claim = flat(canonical(d.what));
+  const body = flat(sentence).replace(/[。!;]$/, '');
+  if (d.direction === 'owed') claim = claim.replace(/^给(?!我|出)/, '给我');
+  if (claim.length < 2 || !body.endsWith(claim)) return false;
+  const lead = body.slice(0, -claim.length).replace(/今天|明天|后天|在?\d{4}年\d{1,2}月\d{1,2}日/g, '');
+  const who = flat(name);
+  const action = lead.startsWith(who) ? lead.slice(who.length) : '';
+  const mine = lead.endsWith(who) && /^我(?:们)?(?:答应|承诺|会|已(?:经)?)(?:给|帮|替)?$/.test(lead.slice(0, -who.length))
+    || /^,我(?:们)?(?:会|来|答应|承诺|负责|已(?:经)?)(?:给[你您])?$/.test(action);
+  const theirs = /^(?:,[你您])?(?:答应|承诺|会|负责|说好|已(?:经)?)(?:给我|帮我)?$/.test(action);
+  if (d.direction === 'owe' ? !mine : !theirs) return false;
   return d.status !== 'done' || /已(?:经)?(?:发|交|收|给|做|办|提供|完成)|完成了|发了|收到了|交付了/.test(sentence);
 }
 
-const uncertain = /\?|(?:吗|么|呢)[。!;]?$|是否|要不要|能不能|可不可以|考虑一下|建议|假如|如果/;
+const uncertain = /\?|(?:吗|么|呢|吧)[。!;]?$|是否|能否|要不要|能不能|可不可以|考虑一下|建议|假如|如果|可能|怎么|如何/;
+const decisionAction = /采用|使用|改用|选用|选择|选定|我(?:们)?选|就用|就选|决定|确定|拍板|敲定|定为|改成|换成|定下|按.+执行/;
+
+// 仅允许一句话开头用逗号隔开的直接称呼，例如“小罗，我会交付设计稿”。
+// 不把普通分句拼接起来，不能用别人的称呼或另一个事项的完成动作补全一条承诺。
+function directAddress(a, sentence) {
+  if (uncertain.test(sentence)) return '';
+  const [name, phrase, more] = sentence.split(',', 3);
+  if (!phrase || more !== undefined || name.trim() !== canonical(counterpart(a))) return '';
+  const direct = phrase.trim().replace(/[。!;]$/, '');
+  // 只接受明确主语和动作紧接事项原文，不能把“我会督促别人交付”认成“我会交付”。
+  const claim = canonical(a.type === 'person' ? a.detail.topic : a.detail.what);
+  if (!claim || !direct.endsWith(claim)) return '';
+  const prefix = flat(direct.slice(0, -claim.length));
+  if (!/^(?:我(?:们)?(?:会|来|答应|承诺|负责|已(?:经)?)|[你您](?:答应|承诺))(?:今天|明天|后天|在\d{4}年\d{1,2}月\d{1,2}日)?(?:给[你您我])?$/.test(prefix)) return '';
+  return name.trim() + ',' + direct;
+}
 
 // 允许直接改写常见动词。只能在同一次输入的同一句中核对，不能靠碰巧相同的关键词或时间认领。
 function supportsClaim(a, sentence) {
@@ -103,13 +130,19 @@ function supportsClaim(a, sentence) {
     .replace(/(?:我(?:们)?)?(?:决定|确定|选择)(?:了)?/g, '');
   let source = sentence;
   if (decision) {
+    if (/推荐|(?:选|用).{1,80}还是|或|之前|前提|先确认|再确认|转述|(?:说|表示|提到|问|称)[,:]/.test(flat(sentence))) return false;
     if (/介绍|优缺点|利弊|评估|分析|讨论|比较|对比|备选|考虑|未定|待定|否决|放弃|暂缓|拒绝|还没|不要|别用|别选|取消|不确定|不选|不采用|不用|不再|不决定|未决定|不使用|(?:他|她|对方|客户|领导)(?:说|决定|选择)/.test(sentence)) return false;
-    const action = /采用|使用|改用|选用|选择|选定|就用|就选|决定|确定|拍板|定为|改成|换成|定下|按.+执行/;
     // 名词可能出现在其他选项里。只核对同一分句中明确选择动作之后的内容。
     const chosen = simplify(canonical(d.chosen || a.text));
     if (!sentence.split(',').some(clause => {
-      const start = clause.search(action);
-      return start >= 0 && (simplify(clause.slice(start)).includes(chosen) || simplify(clause).startsWith(chosen) && action.test(chosen));
+      const start = clause.search(decisionAction);
+      if (start < 0 || !/^(?:我(?:们)?|那(?:么)?|就|最终|最后|正式|现在|直接|已经|这次|本次|先|还是)*$/.test(flat(clause.slice(0, start)))) return false;
+      const selected = simplify(clause.slice(start));
+      const at = selected.indexOf(chosen);
+      // 不能从“用方案乙替代方案甲”里反向认领方案甲。
+      const end = at >= 0 && /^(?:执行)?[。!;]?$/.test(selected.slice(at + chosen.length));
+      return (end && /^(?:(?:我(?:们)?)?选|就选|选定|(?:就)?用|拍板|敲定|定为|改成|换成|定下|按|:)?$/.test(selected.slice(0, at)))
+        || (simplify(clause).replace(/[。!;]$/, '') === chosen && decisionAction.test(chosen));
     })) return false;
   } else {
     if (!supportsPromise(d, sentence, name)) return false;
@@ -149,10 +182,14 @@ function matchInputs(atoms, events) {
     draft.ms = ms;
     if (!d.ocr) draft.count += raw.length;
     const valid = !d.ocr && flat(text).length > draft.count ? d.text : text;
-    const sentences = canonical(valid).split(/(?<=[。!;?])/);
+    const normalized = canonical(valid);
+    const sentences = normalized.split(/(?<=[。!;?])/);
     // 先排除整句疑问或假设，再切分人物、事项，避免逗号隔开的“对吗”被丢掉。
     const clauses = sentences.filter(s => !uncertain.test(s.trim())).flatMap(s => s.split(','));
-    inputs.push({ ms, text: flat(valid), sentences, clauses, ocr: !!d.ocr });
+    // 对同一次输入整体判断反悔、转折或重复选择，不能先切句再分别认领互相冲突的片段。
+    const revised = /[,。!;].{0,12}(?:但|不过|后来|改|换成|反悔|撤回|取消|作废|不算|不是|并非)/.test(normalized);
+    const reselected = clauses.filter(s => decisionAction.test(s)).length > 1;
+    inputs.push({ ms, text: flat(valid), sentences, clauses, revised, reselected, ocr: !!d.ocr });
   }
   return atoms.map((a) => {
     if (!needsCheck(a) || a.detail?.denies?.length || unclearName(a)) return null;
@@ -164,11 +201,15 @@ function matchInputs(atoms, events) {
     for (const input of inputs) {
       // 仅认字匹配的条目必须事先已降级，不能作为本人偏好的依据。
       if (input.ocr && !(signal && a.detail?.ocr)) continue;
+      if (a.type === 'decide' && (input.revised || input.reselected)) continue;
+      if (a.type === 'promise' && input.revised) continue;
       // 一件事的“完成”不能被另一分句中已办完的事情代替。
-      const pieces = a.type === 'promise' ? input.clauses : input.sentences;
+      const clauses = a.type === 'promise' || a.type === 'person'
+        ? input.clauses.concat(input.sentences.map(s => directAddress(a, s)).filter(Boolean)) : input.clauses;
+      const pieces = a.type === 'promise' ? clauses : input.sentences;
       if (signal ? !hasIntactQuote(input.text, q) : !pieces.some(s => supportsClaim(a, s))) continue;
       const topic = a.type === 'person' && canonical(a.detail?.topic);
-      const topicVerified = Boolean(topic && input.clauses.some(s =>
+      const topicVerified = Boolean(topic && clauses.some(s =>
         containsName(s, canonical(a.detail.name)) && hasIntactQuote(s, topic)));
       const roleVerified = a.type === 'person' && input.clauses.some(s =>
         supportsRole(s, canonical(a.detail.name), canonical(a.detail.role)));

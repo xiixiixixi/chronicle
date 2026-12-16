@@ -634,6 +634,25 @@ button.atom-quote:hover { color: var(--ink); }
 .rowx-title .pill { margin-right: 6px; }
 .rowx-title .muted { font-weight: 500; }
 .rowx-side .rowx-meta { margin-top: 0; white-space: nowrap; }
+.review-row { align-items: center; }
+.review-row .rowx-title, .review-row .rowx-meta, .names-only .ref { overflow-wrap: anywhere; }
+.review-row .link { white-space: nowrap; margin-left: 4px; }
+.review-row .rowx-side { flex-wrap: wrap; }
+.review-who { display: block; margin-top: 10px; font-size: 13px; color: var(--ink-2); }
+.review-who .field { display: block; max-width: 18em; margin-top: 4px; }
+.review-group .section-sub { margin-bottom: 12px; }
+.names-only { margin-top: 14px; }
+.names-only .ref { max-width: 100%; }
+.usage-results { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
+.usage-results p { font-size: 14px; line-height: 1.6; background: var(--sheet); padding: 14px 16px; border: 1px solid var(--hair); }
+.usage-results b { display: block; font-size: 16px; margin-bottom: 4px; }
+.memory-stamps { display: flex; flex-wrap: wrap; column-gap: 14px; row-gap: 4px; }
+.exam-paired { font-weight: 600; margin: 8px 0; }
+@media (max-width: 640px) {
+  .review-row, .usage-results { grid-template-columns: minmax(0, 1fr); }
+  .review-row { gap: 10px; }
+  .memory-report .report-head { flex-wrap: wrap; }
+}
 .people { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; }
 .person { padding: 18px 20px; border-radius: var(--r-m); background: var(--sheet); box-shadow: var(--shadow-1), 0 0 0 .5px var(--hair); }
 .person-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }

@@ -439,6 +439,8 @@ export function reviewQueue(home = chronicleHome(), { cadence = 'today', now = D
   const due = active.filter((o) => o.due_at && Date.parse(o.due_at) <= nowMs(now) + (cadence === 'today' ? 86400_000 : 7 * 86400_000));
   const priorities = active
     .filter((o) => ['task', 'project', 'commitment', 'decision', 'incident'].includes(o.type))
+    // 没有近期活动的旧账仍可在复盘中查阅，只有明确到期才需要今天处理。
+    .filter(o => cadence !== 'today' || due.includes(o) || daysBetween(o.updated_at, now) <= ORPHAN_DAYS)
     .sort((a, b) => priorityScore(b, now) - priorityScore(a, now))
     .slice(0, cadence === 'today' ? 3 : 10);
   const insights = active.filter((o) => o.type === 'insight')

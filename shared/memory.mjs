@@ -25,7 +25,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { chronicleHome, parseSegmentTs, readSegmentEvents } from './segments.mjs';
+import { bucketInfo, chronicleHome, listSegments, parseSegmentTs, readSegmentEvents } from './segments.mjs';
 import { stampSegmentDataFile } from './compression.mjs';
 import { typedTextOf } from './input-evidence.mjs';
 import { extractJson, stripReasoning } from './model-config.mjs';
@@ -211,7 +211,7 @@ export function summaryGist(item) {
  * @param {string} home
  * @param {{limit?:number, sinceHours?:number, now?:number|Date, kinds?:string[]}} opts
  */
-export function listRecentSummaries(home = chronicleHome(), { limit = 12, sinceHours = 48, now = Date.now(), kinds = ['10min', '6h'] } = {}) {
+export function listRecentSummaries(home = chronicleHome(), { limit = 12, sinceHours = 48, now = Date.now(), kinds = ['10min', '6h'], before } = {}) {
   const dir = path.join(home, 'summaries');
   if (!existsSync(dir)) return [];
   const nowMs = now instanceof Date ? now.getTime() : Number(now) || Date.now();
@@ -230,6 +230,11 @@ export function listRecentSummaries(home = chronicleHome(), { limit = 12, sinceH
     const type = typeof doc.frontmatter.type === 'string' ? doc.frontmatter.type : (name.startsWith('6h-') ? '6h' : '10min');
     if (!kinds.includes(type)) continue;
     const segment = typeof doc.frontmatter.segment === 'string' ? doc.frontmatter.segment : '';
+    if (before != null) {
+      const start = parseSegmentTs(segment)?.getTime();
+      const end = start + (type === '6h' ? 360 : 10) * 60_000;
+      if (!Number.isFinite(start) || end > Number(before) || start < minMtime) continue;
+    }
     out.push({
       filename: name,
       filePath: file,
@@ -284,7 +289,27 @@ function listMemorySources(home) {
 const sourceKey = (src) => src.key || src.filename;
 
 function unconsumedSources(home, pending) {
-  return listMemorySources(home).filter((src) => pending.consumed[sourceKey(src)] !== src.fingerprint);
+  const candidates = listMemorySources(home).filter(src => pending.consumed[sourceKey(src)] !== src.fingerprint);
+  if (!candidates.some(src => src.key === src.filename)) return candidates;
+  // 旧版可能已写出缺段回顾。只核对本机仍保留的非空段，不拿本机的时段要求其他设备。
+  const expected = new Map();
+  for (const s of listSegments(home)) {
+    if (s.open || !(s.eventCount > 0)) continue;
+    const start = parseSegmentTs(s.segment);
+    if (!start) continue;
+    const name = `6h-${bucketInfo(start).key}.md`;
+    if (!expected.has(name)) expected.set(name, []);
+    expected.get(name).push(s.segment);
+  }
+  return candidates.filter(src => {
+    if (src.key !== src.filename || !expected.has(src.filename)) return true;
+    let declared;
+    try { declared = parseSummaryDoc(readFileSync(src.filePath, 'utf8')).frontmatter.segments; }
+    catch { return false; }
+    return expected.get(src.filename).every(segment =>
+      (!Array.isArray(declared) || declared.includes(segment)) &&
+      existsSync(path.join(home, 'summaries', `10min-${segment}.md`)));
+  });
 }
 
 /** 还没整理进记忆的 6 小时回顾（按时间先后：积压时从最早的开始，一份不跳）。 */
@@ -348,15 +373,23 @@ export function renderRecentSummaries(summaries, { maxChars = 2500, perSummaryCh
  * 没有任何记忆/摘要时返回明确的「无历史记忆」标记（不假装有记忆）。
  * @returns {string} 已按 maxChars 截断
  */
-export function memoryContextForPrompt(home = chronicleHome(), { maxChars = 3000, recentLimit = 5, sinceHours = 72, now } = {}) {
+export function memoryContextForPrompt(home = chronicleHome(), { maxChars = 3000, recentLimit = 5, sinceHours = 72, now, before } = {}) {
   let atoms = [];
   try { atoms = listAtoms(home); } catch { /* 记录不可用时不猜测本人表态。 */ }
-  const { summary, groups } = memoryProgressView(home, { verdicts: taskVerdicts(home, { atoms }) });
+  if (before != null) atoms = atoms.filter(a => a.tsMs < Number(before) && Date.parse(a.extractedAt) < Number(before));
+  // 进度与判断是覆盖更新的视图。重算旧时段时若已无当时的版本，就不采用今天的版本。
+  const available = name => {
+    if (before == null) return true;
+    try { return statSync(path.join(home, name)).mtimeMs <= Number(before); }
+    catch (err) { return err.code === 'ENOENT'; }
+  };
+  const { summary, groups } = available('memory_summary.md') && available('MEMORY.md')
+    ? memoryProgressView(home, { verdicts: taskVerdicts(home, { atoms }) }) : { summary: '', groups: [] };
   const budget = Math.max(300, Number(maxChars) || 3000);
   // 「你」放最前：它改变下一次怎么写；任务摘要和最近摘要是背景证据，排在后面
   let you = '';
-  try { you = youContextForPrompt(home, { maxChars: Math.floor(budget * 0.3), atoms }); } catch { you = ''; }
-  const recent = recentLimit > 0 ? listRecentSummaries(home, { limit: recentLimit, sinceHours, now }) : [];
+  try { if (available('views/you.json')) you = youContextForPrompt(home, { maxChars: Math.floor(budget * 0.3), atoms }); } catch { you = ''; }
+  const recent = recentLimit > 0 ? listRecentSummaries(home, { limit: recentLimit, sinceHours, now, before }) : [];
   if (!summary.trim() && !groups.length && !recent.length && !you) {
     return '无历史记忆（这是本机第一次为这类活动建立记忆；不要编造历史任务）。';
   }
@@ -508,7 +541,7 @@ export function buildConsolidationPrompt({ ongoing = [], memoryMd = '', summarie
     '4. 明确卡住（报错、等别人、做不下去）是 blocked；还在反复修改、或记录里还没看到结果的是 partial，不算卡住。只有本人明确说过哪件事做完了（完整原话写进 done_evidence，摘要文件名写进 references），或「本人在镜子里表过的态」里有这件事的早做完了，才能写 success；拿不到这两种证据就写 partial，不写 success。每件事写 waiting：等别人 / 等材料 / 等自己。清单与档案里同一件事沿用相同标题和等待对象，拿不准就留空。failures 写"发生了什么 + 下次如何避免"，没有就留空数组。',
     '5. 绝不复述敏感值（密码、令牌、验证码、API Key）；若证据里出现，只抽象描述，不照抄。',
     '6. memory_sections 只写这批回顾里有新进展的事；没出现在这批回顾里的旧事不要输出，它们会原样保留。同一件事原样沿用「记得的事」里的任务组名（task_group）和标题（title），不要换说法；只有目标确实不同才新开任务。date 写这件事在这批回顾里最后有进展的那天（看回顾的日期），不是今天。',
-    '7. task_group 是检索/分组主键；scope 和 applies_to 各一句话，帮助未来判断这条记忆是否适用于当前任务（例如项目、目录、时间边界）。keywords 用 3-8 个可检索的词/路径/文件名。',
+    '7. task_group 是检索/分组主键。scope 和 applies_to 各一句话，说明适用的项目、任务和时间边界。keywords 用 3-8 个可检索的词。有明确项目名称或仓库名时，把原名作为独立关键词保留。仅有应用名、技术名或通用目录名时不推测项目，不编造 cwd 或个人路径。',
     '8. preferences/learnings/failures 各最多 3 条，合并同义表述。preferences 只写这次任务明确的要求，不推断本人的长期偏好。只写这件事以后真用得上的具体做法（某个工具的坑、某个流程的顺序、要记住的目录或入口），不写「要核对、要验收、要有证据才算完成」这类空泛的检查要求。',
     '9. 写给本人看：ongoing_tasks、title、preferences、learnings、failures 用大白话，像同事帮你记的笔记——新任务的 title 用「动词 + 对象」说清是哪件事（例如"重做 Chronicle 时间线页面"），省略主语、不写"用户"，不用"任务线、任务弧、未观察到、partial、闭环、落地、落盘"这类词；中文和英文、数字之间加一个空格；evidence 给 AI 回溯用，可以保留原始字符串。',
     `10. 只输出 JSON：${CONSOLIDATION_OUTPUT_SPEC}`,
@@ -1049,8 +1082,15 @@ export function mergeMemorySections(existingMd, sections, { verdicts = new Map()
       group = emptyGroup(name);
       groups.push(group);
     }
-    if (section.scope) group.scope = String(section.scope).trim();
-    if (section.applies_to) group.appliesTo = String(section.applies_to).trim();
+    // 模型的通用描述不能覆盖原有的明确目录，迟到的旧回顾也不能改掉较新的适用范围。
+    const latest = latestTask(group)?.date;
+    const current = !latest || (section.date && section.date >= latest);
+    const updateScope = (old, incoming) => {
+      if (!incoming || (old && !current) || /(?:^|\s)cwd=\/|^\//.test(old)) return old;
+      return String(incoming).trim();
+    };
+    group.scope = updateScope(group.scope, section.scope);
+    group.appliesTo = updateScope(group.appliesTo, section.applies_to);
     const task = findTaskForSection(group, section);
     const normalized = normalizeSectionTask(section);
     if (task) {
@@ -1475,7 +1515,9 @@ export function buildMirror(home = chronicleHome(), { now = new Date(), atoms = 
   }));
   const corrections = list.filter((a) => eligibleSignal(a) && a.detail?.kind === 'corrected' && Number.isFinite(a.tsMs));
   const principles = loadPrinciples(home, { atoms: list })?.principles || [];
-  const repeat = clusterSignals(corrections, { principles })
+  // 已有原则引用的依据不再变成新提醒，也不参与未收录纠正的跨日计数。
+  const covered = new Set(principles.flatMap(p => p.evidence));
+  const repeat = clusterSignals(corrections.filter(a => !covered.has(a.id)))
     .filter((c) => new Set(c.items.map((a) => localDayKey(a.tsMs))).size >= 2)
     .slice(0, MIRROR_REPEAT_LIMIT)
     .map(({ items }) => ({

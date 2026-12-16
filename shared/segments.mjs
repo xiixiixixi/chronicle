@@ -52,6 +52,16 @@ export function parseSegmentTs(name) {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
+export const BUCKET_MS = 6 * 60 * 60 * 1000;
+
+/** 摘要和记忆使用同一组 6 小时时段，按 UTC 00/06/12/18 对齐。 */
+export function bucketInfo(dateLike) {
+  const d = dateLike instanceof Date ? dateLike : new Date(dateLike);
+  if (Number.isNaN(d.getTime())) return null;
+  const start = new Date(Math.floor(d.getTime() / BUCKET_MS) * BUCKET_MS);
+  return { start, end: new Date(start.getTime() + BUCKET_MS), key: start.toISOString().slice(0, 13) };
+}
+
 // ---------- 缓存 ----------
 
 /** home → {rootMtimeMs, atMs, names:string[]}（只缓存目录 listing；内容永远现读现校验） */

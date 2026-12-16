@@ -55,7 +55,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync,
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { chronicleHome, listSegments, readSegmentEvents, parseSegmentTs, segmentUnattended } from './shared/segments.mjs';
+import { BUCKET_MS, bucketInfo, chronicleHome, listSegments, readSegmentEvents, parseSegmentTs, segmentUnattended } from './shared/segments.mjs';
 import { stampSegmentDataFile } from './shared/compression.mjs';
 import { typedTextOf, verifyExtractedSignals } from './shared/input-evidence.mjs';
 import { extractJson, resolveApiKey, stripReasoning } from './shared/model-config.mjs';
@@ -64,7 +64,7 @@ import { sensitiveField, ATOM_OUTPUT_SPEC, ATOM_PROMPT_RULES, DRAFT_RAPID_GAP_MS
 import { EXAM_GIVEUP_ATTEMPTS, examPending, recordExamFailure, runExam, transientModelError } from './shared/exam.mjs';
 import { acquireLease } from './shared/sync.mjs';
 
-export const BUCKET_MS = 6 * 60 * 60 * 1000;
+export { BUCKET_MS, bucketInfo };
 /** frontmatter 协议版本（改提示词/字段语义时递增，便于回溯摘要由哪版生成）。 */
 export const PROMPT_VERSION = '10';
 /** 6h 合并输入字符上限（头+尾保留，中段省略）。 */
@@ -952,7 +952,8 @@ export async function callLLM({ cfg, apiKey, prompt, fetchImpl, timeoutMs, maxTo
         model: cfg.model,
         messages: [
           { role: 'system', content: typeof system === 'string' && system.trim() ? system : LLM_SYSTEM_PROMPT },
-          { role: 'user', content: redactSecrets(prompt) },
+          // 按字符预算截断时可能截开代理对，部分模型服务会拒收整个请求。
+          { role: 'user', content: redactSecrets(prompt).toWellFormed() },
         ],
         temperature: 0.2,
         max_tokens: Number.isInteger(maxTokens) && maxTokens > 0 ? maxTokens : 3000,
@@ -1209,6 +1210,7 @@ export function parseDeadLetterContent(raw) {
       message: typeof obj.message === 'string' ? obj.message : '',
       at: typeof obj.at === 'string' ? obj.at : '',
       attempts: Number.isFinite(obj.attempts) ? obj.attempts : 0,
+      ...(typeof obj.pausedFor === 'string' ? { pausedFor: obj.pausedFor } : {}),
     };
     entry.key = deadLetterKey(entry);
     const prev = entries.get(entry.key);
@@ -1278,6 +1280,7 @@ export async function retryDeadLetter(home = chronicleHome(), { dryRun = false, 
 
   // 重建日志（单轮，不追加重复项）：成功移除、失败 attempts+1、坏行丢弃
   const nowIso = new Date().toISOString();
+  const latest = new Map(readDeadLetters(home).map(e => [deadLetterKey(e), e]));
   const keep = [];
   for (const entry of entries) {
     const o = outcome.get(entry.key);
@@ -1290,6 +1293,7 @@ export async function retryDeadLetter(home = chronicleHome(), { dryRun = false, 
       code: o?.code ?? entry.code,
       message: o?.message ?? entry.message,
       attempts: (entry.attempts || 0) + 1,
+      ...(latest.get(entry.key)?.pausedFor ? { pausedFor: latest.get(entry.key).pausedFor } : {}),
     }));
   }
   if (keep.length) writeFileAtomic(file, `${keep.join('\n')}\n`);
@@ -1380,14 +1384,6 @@ export function bucketSourceDigest(home, summaryFilenames) {
 
 // ---------- 两级摘要生成 ----------
 
-/** Date → 所在 UTC 6h 桶（00/06/12/18 对齐）。 */
-export function bucketInfo(dateLike) {
-  const d = dateLike instanceof Date ? dateLike : new Date(dateLike);
-  if (Number.isNaN(d.getTime())) return null;
-  const start = new Date(Math.floor(d.getTime() / BUCKET_MS) * BUCKET_MS);
-  return { start, end: new Date(start.getTime() + BUCKET_MS), key: start.toISOString().slice(0, 13) };
-}
-
 /** 段的起止时间：优先 metadata，兜底目录名 + 首末事件。 */
 function segmentTimeRange(seg, events) {
   let start = seg.segmentStart ? new Date(seg.segmentStart) : parseSegmentTs(seg.segment);
@@ -1412,11 +1408,11 @@ function memoryPromptParts(home, { now = new Date(), recentLimit = 5, memoryChar
   let memoryContext = '';
   let recentSummaries = '';
   try {
-    memoryContext = memoryContextForPrompt(home, { maxChars: memoryChars, recentLimit: 0, now });
+    memoryContext = memoryContextForPrompt(home, { maxChars: memoryChars, recentLimit: 0, now, before: now });
     if (memoryContext.startsWith('无历史记忆')) memoryContext = '';
   } catch { memoryContext = ''; }
   try {
-    const recent = listRecentSummaries(home, { limit: recentLimit + 1, sinceHours: 48, now })
+    const recent = listRecentSummaries(home, { limit: recentLimit + 1, sinceHours: 48, now, before: now })
       .filter((item) => item.segment !== excludeSegment)
       .slice(0, recentLimit);
     recentSummaries = renderRecentSummaries(recent, { maxChars: recentChars });
@@ -1439,7 +1435,7 @@ function makeMemoryLLM({ home, cfg, env, fetchImpl }) {
  * 调 LLM 并解析成 {title, body, usage}；带重试。
  * @throws SummarizeError（不可重试或重试耗尽）
  */
-async function runLLMShape({ home, cfg, env, fetchImpl, prompt, fallbackTitle: fb, sleep, maxTokens, log = () => {}, atomCtx = null }) {
+async function runLLMShape({ home, cfg, env, fetchImpl, prompt, fallbackTitle: fb, sleep, maxTokens, log = () => {}, atomCtx = null, onRequest }) {
   // key 解析优先级：secrets.json（0600）→ apiKeyEnv 环境变量 → 无；永不回显 key
   const { key: apiKey } = resolveApiKey(home, cfg, env);
   if (cfg.apiKeyEnv && !apiKey) {
@@ -1453,7 +1449,10 @@ async function runLLMShape({ home, cfg, env, fetchImpl, prompt, fallbackTitle: f
     let llmResult;
     try {
       llmResult = await withRetry(
-        () => callLLM({ cfg, apiKey, prompt, fetchImpl, maxTokens }),
+        () => {
+          onRequest?.();
+          return callLLM({ cfg, apiKey, prompt, fetchImpl, maxTokens });
+        },
         { sleep },
       );
     } catch (err) {
@@ -1474,8 +1473,7 @@ async function runLLMShape({ home, cfg, env, fetchImpl, prompt, fallbackTitle: f
     const bare = cleaned.trim();
     if (bare && !/^[{[]/.test(bare)) return { title: fb, description: '', body: bare, usage, suggestion: null, next_actions: [], atoms: [] };
     if (attempt === 0) {
-      // 只记错误信息与截断内容（不写事件数据）
-      log(`摘要解析失败，重试一次：length=${cleaned.length} excerpt=${cleaned.slice(0, 120).replace(/\s+/g, ' ')}`);
+      log(`摘要解析失败，重试一次：length=${cleaned.length}`);
     }
   }
   // 两次都拿不到 JSON：退回旧的宽松解析（裸文本当 body，标题用兜底）
@@ -1509,6 +1507,45 @@ function failureInfo(err) {
   return { code: err?.code ?? 'llm-error', message: String(err?.message ?? err ?? '') };
 }
 
+// 只暂停来源、模型和提示词版本均未变化的那一项。网络、额度、限流仍走原有退避。
+function requestFingerprint(cfg, digest) {
+  return sha256(JSON.stringify([digest, PROMPT_VERSION, cfg.provider, cfg.baseUrl, cfg.model,
+    cfg.maxTokens, cfg.maxChars, cfg.reasoningEffort]));
+}
+
+function rejectsPayload(err) {
+  return err?.code === 'LLM_HTTP' && /LLM HTTP (413|422)\b/.test(err.message);
+}
+
+async function requestSummary({ entry, digest, retryFailed, buildPrompt, ...opts }) {
+  const { home, cfg, log } = opts;
+  const previous = readDeadLetters(home).find(e => deadLetterKey(e) === deadLetterKey(entry));
+  const fingerprint = requestFingerprint(cfg, digest);
+  const paused = previous?.pausedFor === fingerprint;
+  if (paused && !retryFailed) return { skipped: 'paused', code: 'SUMMARY_PAUSED' };
+  // 兼容旧版失败清单。已被拒过的原请求直接走精简版，不重新提交原文。
+  let compact = rejectsPayload(previous) && (!previous.pausedFor || paused);
+  let attempts = 0;
+  for (;;) {
+    const prompt = buildPrompt(compact);
+    try {
+      return await runLLMShape({ ...opts, prompt, onRequest: () => { attempts += 1; } });
+    } catch (err) {
+      if (!compact && rejectsPayload(err) && buildPrompt(true) !== prompt) {
+        compact = true;
+        log('模型未接受摘要请求，改用精简材料补一次');
+        continue;
+      }
+      const info = failureInfo(err);
+      if (info.code !== 'NO_API_KEY' && info.code !== 'NO_FETCH') {
+        const pause = info.code === 'LLM_HTTP' && !isRetryableError(err);
+        appendDeadLetter(home, { ...entry, ...info, attempts, ...(pause ? { pausedFor: fingerprint } : {}) });
+      }
+      return { skipped: info.code, error: info.message, code: info.code };
+    }
+  }
+}
+
 /** 断网/超时类错误：本轮停止继续尝试，等网络恢复后补跑。 */
 const NETWORK_FAILURE_CODES = new Set([
   'LLM_NETWORK', 'LLM_TIMEOUT', 'ETIMEDOUT', 'ENOTFOUND', 'ECONNREFUSED', 'ECONNRESET', 'EAI_AGAIN',
@@ -1521,7 +1558,7 @@ export function isNetworkFailure(code) {
  * 生成一个段的 10min 摘要。
  * @returns {Promise<{file?: string, title?: string, skipped?: string, error?: string}>}
  */
-export async function summarizeSegment(home, seg, { cfg, env = process.env, fetchImpl, force = false, sleep, log = () => {} } = {}) {
+export async function summarizeSegment(home, seg, { cfg = loadSummarizerConfig(home), env = process.env, fetchImpl, force = false, retryFailed = force, sleep, log = () => {} } = {}) {
   const file = path.join(summariesDir(home), `10min-${seg.segment}.md`);
   if (!force && existsSync(file)) return { skipped: 'already-summarized', file };
   const { events } = readSegmentEvents(home, seg.segment);
@@ -1560,22 +1597,19 @@ export async function summarizeSegment(home, seg, { cfg, env = process.env, fetc
     extractedAt: new Date().toISOString(),
     events, // 逐条核实模型引用的本人输入，认字结果单独降级
   };
-  const memory = memoryPromptParts(home, { excludeSegment: seg.segment });
-  try {
-    ({ title, description, body, usage, suggestion = null, next_actions: nextActions = [], atoms = [] } = await runLLMShape({
-      home, cfg, env, fetchImpl, sleep, log, atomCtx,
-      prompt: build10MinPrompt(serializeOperationSequences(events, { maxChars: eventsBudget(cfg) }), memory),
-      fallbackTitle: title,
-      maxTokens: cfg.maxTokens ?? DEFAULT_MAX_TOKENS,
-    }));
-  } catch (err) {
-    const info = failureInfo(err);
-    // 失败不写半成品：pending 模式记为跳过，CLI 强制模式向上抛（由调用方处理）
-    if (info.code !== 'NO_API_KEY' && info.code !== 'NO_FETCH') {
-      appendDeadLetter(home, { kind: '10min', segment: seg.segment, ...info, attempts: RETRY_DELAYS_MS.length + 1 });
-    }
-    return { skipped: info.code, error: info.message, code: info.code };
-  }
+  const digest = segmentSourceDigest(home, seg.segment);
+  const result = await requestSummary({
+    entry: { kind: '10min', segment: seg.segment }, digest, retryFailed,
+    home, cfg, env, fetchImpl, sleep, log, atomCtx, fallbackTitle: title, maxTokens: cfg.maxTokens ?? DEFAULT_MAX_TOKENS,
+    buildPrompt: compact => compact
+      ? build10MinPrompt(serializeOperationSequences(events, {
+          maxChars: Math.min(12_000, eventsBudget(cfg)), axMaxChars: 500, axMaxPerWindow: 1,
+        }))
+      : build10MinPrompt(serializeOperationSequences(events, { maxChars: eventsBudget(cfg) }),
+          memoryPromptParts(home, { now: range.start, excludeSegment: seg.segment })),
+  });
+  if (result.skipped) return result;
+  ({ title, description, body, usage, suggestion = null, next_actions: nextActions = [], atoms = [] } = result);
   const md = `${buildFrontmatter({
     title,
     description: description || deriveDescription(body, title),
@@ -1584,7 +1618,7 @@ export async function summarizeSegment(home, seg, { cfg, env = process.env, fetc
     type: '10min',
     model: cfg.model,
     promptVersion: PROMPT_VERSION,
-    sourceDigest: segmentSourceDigest(home, seg.segment),
+    sourceDigest: digest,
     ...(suggestion ? { suggestion } : {}),
     ...(nextActions.length ? { next_actions: nextActions } : {}),
     ...(atoms.length ? { atomCount: atoms.length } : {}),
@@ -1698,7 +1732,7 @@ export async function runPendingExams(home = chronicleHome(), { cfg = null, env 
   return halted ? { days, failures, halted } : { days, failures };
 }
 
-export async function summarize6hBucket(home, bucketKey, { cfg, env = process.env, fetchImpl, force = false, sleep, log = () => {}, consolidate = true } = {}) {
+export async function summarize6hBucket(home, bucketKey, { cfg = loadSummarizerConfig(home), env = process.env, fetchImpl, force = false, retryFailed = force, sleep, log = () => {}, consolidate = true } = {}) {
   const file = path.join(summariesDir(home), `6h-${bucketKey}.md`);
   const info = bucketInfo(new Date(`${bucketKey}:00:00.000Z`));
   if (!info) return { skipped: 'bad-bucket' };
@@ -1720,6 +1754,10 @@ export async function summarize6hBucket(home, bucketKey, { cfg, env = process.en
     for (const a of s.applications) if (!applications.includes(a)) applications.push(a);
   }
   if (!blocks.length) return { skipped: 'empty' };
+  // 单独重试也必须检查来源；还要覆盖批量盘点之后又关闭新段的情况。
+  const written = new Set(segNames);
+  const missing = listSegments(home).filter(s => !s.open && s.eventCount > 0 && !written.has(s.segment));
+  if (missingBuckets(missing).has(bucketKey)) return { skipped: 'missing-summaries' };
 
   const digest = bucketSourceDigest(home, sourceFiles);
   let refreshed = false;
@@ -1755,8 +1793,6 @@ export async function summarize6hBucket(home, bucketKey, { cfg, env = process.en
   try {
     eventLines = bucketEventOverview(home, bucketKey, { maxChars: Math.max(2_000, Math.min(8_000, Math.floor(budget * 0.25))) });
   } catch { eventLines = ''; }
-  const memory = memoryPromptParts(home, { now: info.start });
-  const prompt = build6hPrompt(blocks, { maxChars: budget, eventLines, ...memory });
   const maxTokens = cfg.maxTokens ?? DEFAULT_MAX_TOKENS;
   let title = `${hhmm(info.start)}-${hhmm(info.end)} 活动汇总`;
   let description = '';
@@ -1764,15 +1800,15 @@ export async function summarize6hBucket(home, bucketKey, { cfg, env = process.en
   let usage = null;
   let suggestion = null;
   let nextActions = [];
-  try {
-    ({ title, description, body, usage, suggestion = null, next_actions: nextActions = [] } = await runLLMShape({ home, cfg, env, fetchImpl, prompt, fallbackTitle: title, sleep, maxTokens, log }));
-  } catch (err) {
-    const failure = failureInfo(err);
-    if (failure.code !== 'NO_API_KEY' && failure.code !== 'NO_FETCH') {
-      appendDeadLetter(home, { kind: '6h', bucket: bucketKey, ...failure, attempts: RETRY_DELAYS_MS.length + 1 });
-    }
-    return { skipped: failure.code, error: failure.message, code: failure.code };
-  }
+  const result = await requestSummary({
+    entry: { kind: '6h', bucket: bucketKey }, digest, retryFailed,
+    home, cfg, env, fetchImpl, sleep, log, fallbackTitle: title, maxTokens,
+    buildPrompt: compact => build6hPrompt(blocks, compact
+      ? { maxChars: Math.min(budget, 12_000) }
+      : { maxChars: budget, eventLines, ...memoryPromptParts(home, { now: info.start }) }),
+  });
+  if (result.skipped) return result;
+  ({ title, description, body, usage, suggestion = null, next_actions: nextActions = [] } = result);
   const md = `${buildFrontmatter({
     title,
     description: description || deriveDescription(body, title),
@@ -1804,6 +1840,8 @@ export async function summarize6hBucket(home, bucketKey, { cfg, env = process.en
  */
 export function summarizeBacklog(home = chronicleHome(), { now = new Date() } = {}) {
   const nowDate = now instanceof Date ? now : new Date(now);
+  const cfg = loadSummarizerConfig(home);
+  const paused = new Map(readDeadLetters(home).filter(e => e.pausedFor).map(e => [deadLetterKey(e), e.pausedFor]));
   const segments = listSegments(home).filter((s) => !s.open && s.eventCount > 0);
   const summaries = listSummaries(home);
   const ten = summaries.filter((s) => s.type === '10min' && s.segment);
@@ -1811,6 +1849,10 @@ export function summarizeBacklog(home = chronicleHome(), { now = new Date() } = 
   const pending10 = segments
     .filter((s) => !tenSegments.has(s.segment))
     .map((s) => ({ segment: s.segment, eventCount: s.eventCount }));
+  let failedSummaries = pending10.filter(({ segment }) => {
+    const fingerprint = paused.get(`10min:${segment}`);
+    return fingerprint && fingerprint === requestFingerprint(cfg, segmentSourceDigest(home, segment));
+  }).length;
   const buckets = new Map();
   for (const s of ten) {
     const d = parseSegmentTs(s.segment);
@@ -1820,8 +1862,9 @@ export function summarizeBacklog(home = chronicleHome(), { now = new Date() } = 
     buckets.get(info.key).sourceFiles.push(s.filename);
   }
   const pending6h = [];
+  const incomplete = missingBuckets(pending10);
   for (const b of buckets.values()) {
-    if (nowDate.getTime() < b.end) continue;
+    if (nowDate.getTime() < b.end || incomplete.has(b.key)) continue;
     const file = path.join(summariesDir(home), `6h-${b.key}.md`);
     let reason = 'missing';
     if (existsSync(file)) {
@@ -1832,12 +1875,25 @@ export function summarizeBacklog(home = chronicleHome(), { now = new Date() } = 
       } catch { reason = 'unreadable'; }
     }
     pending6h.push({ bucket: b.key, reason });
+    const fingerprint = paused.get(`6h:${b.key}`);
+    if (fingerprint && fingerprint === requestFingerprint(cfg, bucketSourceDigest(home, b.sourceFiles))) failedSummaries++;
   }
   return {
     pending10,
     pending6h,
+    failedSummaries,
     counts: { summaries10: pending10.length, summaries6h: pending6h.length },
   };
+}
+
+// 缺段只挡住所属的六小时回顾。缺少的短摘要已经计入待处理数，不重复计数。
+function missingBuckets(missing) {
+  const keys = new Set();
+  for (const item of missing) {
+    const date = parseSegmentTs(item.segment);
+    if (date) keys.add(bucketInfo(date).key);
+  }
+  return keys;
 }
 
 /**
@@ -1858,7 +1914,7 @@ export async function consolidatePendingMemory(home = chronicleHome(), { cfg, en
  * 摘要器未启用（none/未配置/缺 key 配置）时零副作用返回。
  * @returns {Promise<{checked: number, summarized10: number, summarized6h: number, skipped: string[]}>}
  */
-export async function summarizePending(home = chronicleHome(), { env = process.env, fetchImpl, log = () => {}, now = () => new Date(), sleep, consolidate = true, maxDurationMs = DEFAULT_MAX_DURATION_MS } = {}) {
+export async function summarizePending(home = chronicleHome(), { env = process.env, fetchImpl, log = () => {}, now = () => new Date(), sleep, consolidate = true, retryFailed = false, maxDurationMs = DEFAULT_MAX_DURATION_MS } = {}) {
   const cfg = loadSummarizerConfig(home);
   const result = { checked: 0, summarized10: 0, summarized6h: 0, consolidated: 0, skipped: [], remaining: 0, stoppedByDeadline: false, offline: false, offlineError: '', offlineCode: '', durationMs: 0 };
   if (!cfg.enabled || cfg.provider === 'none') return result;
@@ -1878,14 +1934,14 @@ export async function summarizePending(home = chronicleHome(), { env = process.e
   for (let i = 0; i < segments.length; i += 1) {
     if (i > 0 && overBudget()) { result.stoppedByDeadline = true; break; }
     const seg = segments[i];
-    const r = await summarizeSegment(home, seg, { cfg, env, fetchImpl, sleep, log });
+    const r = await summarizeSegment(home, seg, { cfg, env, fetchImpl, sleep, log, retryFailed });
     done10 += 1;
     if (r.file && !r.skipped) {
       result.summarized10 += 1;
       log(`10min 摘要完成: ${seg.segment}`);
     } else if (r.skipped && r.skipped !== 'already-summarized' && r.skipped !== 'empty') {
       result.skipped.push(`${seg.segment}: ${r.skipped}`);
-      log(`10min 摘要跳过（${r.skipped}）: ${seg.segment}`);
+      if (r.skipped !== 'paused') log(`10min 摘要跳过（${r.skipped}）: ${seg.segment}`);
       if (haltsRound(r.code || r.skipped)) {
         result.offline = true;
         result.offlineCode = r.code || r.skipped;
@@ -1896,26 +1952,14 @@ export async function summarizePending(home = chronicleHome(), { env = process.e
     }
   }
 
-  // 6h 合并：桶已结束 + 桶内有 10min 摘要；已存在但 sourceDigest 变化的也会重算
-  const nowMs = now().getTime();
-  const buckets = new Map();
-  for (const s of listSummaries(home)) {
-    if (s.type !== '10min' || !s.segment) continue;
-    const b = parseSegmentTs(s.segment);
-    const bucket = b && bucketInfo(b);
-    if (bucket) buckets.set(bucket.key, true);
-  }
-  // 按时间先后（桶名即 UTC 时间）：记忆整理要从最早的回顾接着往后并
-  const ended = [...buckets.keys()].sort().filter((key) => {
-    const info = bucketInfo(new Date(`${key}:00:00.000Z`));
-    return info && nowMs >= info.end.getTime();
-  });
+  // 短摘要补齐后统一盘点，只处理缺失或来源已变的回顾。避免为每份旧回顾重读整个摘要目录。
+  const ended = summarizeBacklog(home, { now: now() }).pending6h.map(item => item.bucket).sort();
   let done6h = 0;
   for (let i = 0; i < ended.length; i += 1) {
     if (result.offline) break;
     if ((done10 > 0 || i > 0) && overBudget()) { result.stoppedByDeadline = true; break; }
     const key = ended[i];
-    const r = await summarize6hBucket(home, key, { cfg, env, fetchImpl, sleep, log, consolidate });
+    const r = await summarize6hBucket(home, key, { cfg, env, fetchImpl, sleep, log, consolidate, retryFailed });
     done6h += 1;
     if (r.file && !r.skipped) {
       result.summarized6h += 1;

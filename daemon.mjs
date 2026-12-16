@@ -71,6 +71,7 @@ import { buildMirror, groupsByRecency, memoryProgressView, parseMemoryDocument, 
 import { deriveDecisions, deriveLedger, derivePeople, deriveShift, deriveTaste, eligibleSignal, deviceId, listAtoms, loadPrinciples, memoryFeedback } from './shared/atoms.mjs';
 import { activityDigest, rhythmForHome } from './shared/rhythm.mjs';
 import { examTotals, loadExam } from './shared/exam.mjs';
+import { toolUsage } from './shared/tool-usage.mjs';
 import { exportDevice, sharedActivity, sharedWatermarks, shortDevice } from './shared/sync.mjs';
 import {
   listAgents, registerAgent, grantPermission, revokeGrant, checkPermission, recordAgentOutcome,
@@ -1240,8 +1241,9 @@ function readCappedMarkdown(file, maxBytes = MEMORY_MARKDOWN_MAX_BYTES) {
 function readRecentMemorySummaries(home, limit = MEMORY_RECENT_LIMIT) {
   const dir = path.join(home, 'summaries');
   let names;
-  try { names = readdirSync(dir); } catch { return []; }
+  try { names = readdirSync(dir); } catch { return { recentSummaries: [], latestSummaryAt: null }; }
   const items = [];
+  let latestWrite = 0;
   for (const name of names) {
     if (!name.endsWith('.md')) continue; // _deadletter.log / 临时文件跳过
     const file = path.join(dir, name);
@@ -1254,6 +1256,7 @@ function readRecentMemorySummaries(home, limit = MEMORY_RECENT_LIMIT) {
     const segment = typeof parsed.segment === 'string' ? parsed.segment : '';
     const tsMs = segmentTsMs(segment) ?? (Number.isFinite(mtimeMs) ? mtimeMs : null);
     const type = typeof parsed.type === 'string' && parsed.type ? parsed.type : (name.startsWith('6h-') ? '6h' : '10min');
+    if (type === '10min' && Number.isFinite(mtimeMs)) latestWrite = Math.max(latestWrite, mtimeMs);
     items.push({
       file: name,
       type,
@@ -1266,7 +1269,10 @@ function readRecentMemorySummaries(home, limit = MEMORY_RECENT_LIMIT) {
     });
   }
   items.sort((a, b) => b._sortMs - a._sortMs || a.file.localeCompare(b.file));
-  return items.slice(0, Math.max(0, limit)).map(({ _sortMs, ...rest }) => rest);
+  return {
+    recentSummaries: items.slice(0, Math.max(0, limit)).map(({ _sortMs, ...rest }) => rest),
+    latestSummaryAt: latestWrite ? isoFromMs(latestWrite) : null,
+  };
 }
 
 /** MEMORY.md → 记忆页要的结构：组按最近进展排序，组内的事新→旧（同一天后写入的在前）。 */
@@ -1311,15 +1317,17 @@ export function buildMemoryPayload(home = chronicleHome()) {
   });
   const groups = memoryGroupsForApi(progress.groups);
   const atomsView = buildAtomsView(home, { groups, progress, atoms });
-  const recentSummaries = readRecentMemorySummaries(home);
+  const { recentSummaries, latestSummaryAt } = readRecentMemorySummaries(home);
   const stamps = [summary?.mtimeMs, memory?.mtimeMs, Date.parse(atomsView.principlesAsOf || ''),
-    ...recentSummaries.map((r) => Date.parse(r.ts ?? ''))].filter((x) => Number.isFinite(x));
+    Date.parse(latestSummaryAt || '')].filter(Number.isFinite);
   const updatedAt = stamps.length ? isoFromMs(Math.max(...stamps)) : null;
   return {
     ok: true,
     memory: {
       summaryMarkdown: progress.summary,
       updatedAt,
+      progressUpdatedAt: isoFromMs(summary?.mtimeMs ?? memory?.mtimeMs),
+      latestSummaryAt,
       hasSummary: Boolean(summary),
       hasMemory: Boolean(memory),
       groupCount: groups.length,
@@ -1358,6 +1366,7 @@ export function buildAtomsView(home = chronicleHome(), { now = new Date(), rhyth
   } catch { shift = null; }
   const view = {
     count: atoms.length,
+    toolUsage: toolUsage(home, now),
     principles: principles?.principles || [],
     principlesAsOf: principles?.asOf || null,
     taste: deriveTaste(atoms.filter(eligibleSignal), { includeTemporary: true }),
@@ -2221,8 +2230,9 @@ export function createHttpApp({ daemon, home, webDir = path.join(REPO_ROOT, 'web
       if (req.method === 'POST' && url.pathname === '/api/memory/feedback') {
         try {
           const body = await readBody(req);
-          const action = ['deny', 'confirm', 'task'].includes(body && body.action) ? body.action : '';
-          if (!action) return sendJson(400, { ok: false, error: 'action 必须是 deny、confirm 或 task' });
+          const review = ['verify', 'verify-topic', 'dismiss-topic'].includes(body?.action);
+          const action = review || ['deny', 'confirm', 'task'].includes(body?.action) ? body.action : '';
+          if (!action) return sendJson(400, { ok: false, error: '不支持的记忆操作' });
           if (action === 'task') {
             // 镜子里对一件卡住的事表态：还做 / 不做了 / 早做完了
             const title = typeof body.title === 'string' ? body.title.slice(0, 120) : '';
@@ -2234,8 +2244,15 @@ export function createHttpApp({ daemon, home, webDir = path.join(REPO_ROOT, 'web
           }
           const ids = Array.isArray(body.ids) ? body.ids.filter((x) => typeof x === 'string' && /^[\w-]+:\d+:[0-9a-f]{8}$/.test(x)) : [];
           if (!ids.length) return sendJson(400, { ok: false, error: 'ids 里没有有效的原子 id' });
+          if (review && body.ids.length !== 1) return sendJson(400, { ok: false, error: '请一次核对一条记忆' });
           const text = typeof body.text === 'string' ? body.text.slice(0, 120) : '';
-          const result = memoryFeedback(home, { action, ids, text });
+          const reviewKey = typeof body.reviewKey === 'string' ? body.reviewKey : undefined;
+          if ((review || body.reviewKey !== undefined) && !/^[a-f0-9]{64}$/.test(reviewKey)) {
+            return sendJson(400, { ok: false, error: '缺少核对版本，请刷新页面' });
+          }
+          const who = typeof body.who === 'string' ? body.who : '';
+          const result = memoryFeedback(home, { action, ids, text, who, reviewKey });
+          if (result?.error) return sendJson(result.code === 'STALE_REVIEW' ? 409 : 400, { ok: false, error: result.error });
           appendAudit(home, { actor: 'user', action: `memory.${action}`, target: ids.join(','), detail: { count: ids.length } });
           return sendJson(200, { ok: true, ...result });
         } catch (err) {
@@ -2898,7 +2915,7 @@ export function createHttpApp({ daemon, home, webDir = path.join(REPO_ROOT, 'web
                 title: r.title ?? null,
               };
             }
-            const r = await summarizePending(home, { log: (m) => log(`[summarize] ${m}`) });
+            const r = await summarizePending(home, { retryFailed: true, log: (m) => log(`[summarize] ${m}`) });
             // 多设备：这一轮有新原子 / 新摘要就推到共享目录（没配 sync.dir 时什么都不做）
             try { exportDevice(home); } catch { /* 共享目录暂时写不进去：下一轮再推 */ }
             return {

@@ -27,7 +27,7 @@ const HOST_BIN = path.join(REPO_ROOT, 'host', 'chronicle-daemon');
 
 export const APP_NAME = 'Chronicle Helper';
 export const APP_BUNDLE_ID = 'com.chronicle.daemon-helper';
-export const APP_VERSION = '0.3.0';
+export const APP_VERSION = '0.6.0';
 /** launchd 开机自启的 label（与 uninstall.mjs 共用）。 */
 export const LAUNCHD_LABEL = 'com.chronicle.daemon';
 /** 菜单栏 App（M1）：<home>/Chronicle.app，bundle id com.chronicle.menubar。 */
